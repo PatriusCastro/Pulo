@@ -1,6 +1,7 @@
 //! Auto-update from GitHub Releases. Builds from the release workflow publish a signed
-//! latest.json; Pulo checks it 30 s after start and then daily, and only installs when
-//! the user picks the tray item.
+//! latest.json; Pulo checks it 30 s after start and then daily, and installs when the user
+//! picks the tray item, or by itself with "Install updates automatically" (autoUpdate in
+//! prefs.ts) once the island is closed.
 use std::{
     sync::{Mutex, OnceLock},
     thread,
@@ -61,9 +62,22 @@ pub fn start(app: AppHandle, item: MenuItem<Wry>) {
     let _ = ITEM.set(item);
     let _ = thread::Builder::new().name("update".into()).spawn(move || {
         thread::sleep(Duration::from_secs(30)); // don't compete with startup
+        let mut checked: Option<std::time::Instant> = None;
+        let mut auto_tried = false; // once per run: a failing install mustn't retry every minute
         loop {
-            block_on(check(&app));
-            thread::sleep(Duration::from_secs(24 * 3600));
+            if checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(24 * 3600)) {
+                block_on(check(&app));
+                checked = Some(std::time::Instant::now());
+            }
+            // Read each minute, so switching it on with an update waiting installs it soon.
+            let auto = crate::load_settings(&app).ui["autoUpdate"].as_bool() == Some(true);
+            // Only while the island is closed: installing quits Pulo, mid-use that loses what
+            // you were doing (a to-do being typed, an open page).
+            if auto && !auto_tried && PENDING.lock().unwrap().is_some() && crate::resting(*crate::REGION.lock().unwrap()) {
+                auto_tried = true;
+                clicked(&app);
+            }
+            thread::sleep(Duration::from_secs(60));
         }
     });
 }

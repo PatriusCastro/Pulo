@@ -6,7 +6,7 @@ import * as P from "./pomodoro";
 import { ICONS, Icon } from "./icons";
 import { ToolPage, clockLeft, fmtRate, isTool, type PowerTimer, type Stats, type ToolId } from "./IslandTools";
 import { TodoTab } from "./Todo";
-import { accentOf, EMPTY_SETTINGS, prefsOf, SHORTCUTS, TAB_LABEL, type Settings, type Tab } from "./prefs";
+import { accentOf, EMPTY_SETTINGS, prefsOf, SHORTCUTS, surfaceVars, TAB_LABEL, type Settings, type Tab } from "./prefs";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
@@ -58,8 +58,6 @@ const EXPANDED = { w: 420, h: 268 };
 const CLEAR_MS = 420;
 /** Tools that also sit on Now, under the song or the clock. */
 const QUICK = ["mic", "bluetooth", "dark", "awake"];
-/** Their names there, where a quarter of the row is all the room. */
-const QUICK_LABEL: Record<string, string> = { dark: "Dark", awake: "Awake" };
 /** Removing one row: its slide and fold (.recent-row.leaving). */
 const LEAVE_MS = 300;
 /** A heads-up at rest: the pill stretches out sideways to hold it (.pill.wide). */
@@ -1078,7 +1076,10 @@ export default function App() {
         {shuffleBtn}
         {repeatBtn}
         {/* Volume: the speaker mutes and unmutes, the wheel nudges it, the number says where it is. */}
-        <div className={`volume-row${muted ? " muted" : ""}`} title="Scroll to change the volume" onWheel={(e) => changeVolume(volume + (e.deltaY < 0 ? 0.02 : -0.02))}>
+        <div className={`volume-row${muted ? " muted" : ""}`} title="Scroll to change the volume" onWheel={(e) => {
+          e.stopPropagation(); // the volume's, not the panel's (tab switching)
+          changeVolume(volume + (e.deltaY < 0 ? 0.02 : -0.02));
+        }}>
           <button className="icon-btn" aria-label={muted ? "Unmute" : "Mute"} aria-pressed={muted} title={muted ? "Unmute" : "Mute"} onClick={toggleMute}>
             <Icon d={muted || volume <= 0 ? ICONS.mute : volume < 0.5 ? ICONS.volume : ICONS.volumeHigh} size={16} />
           </button>
@@ -1114,17 +1115,63 @@ export default function App() {
   // returns from the left). Keying the tab body on the page replays a one-shot animation.
   const pageKey = tool ? `tool-${tool}` : shown === "now" && musicPage && media ? "music" : shown;
   const page = useRef<{ key: string; dir: "" | "fwd" | "back" }>({ key: pageKey, dir: "" });
+  const body = useRef<HTMLDivElement>(null);
+  const outgoing = useRef<HTMLElement | null>(null);
   if (page.current.key !== pageKey) {
     const at = (k: string) => (k.startsWith("tool-") ? tabs.length + 1 : k === "music" ? tabs.length : tabs.indexOf(k as Tab));
     page.current = { key: pageKey, dir: at(pageKey) > at(page.current.key) ? "fwd" : "back" };
+    // A still copy of the old page, taken before React swaps it out, to slide off the other
+    // way while the new one comes in (.page-out). Still: no state, no effects, no clicks.
+    const old = body.current;
+    if (old && isOpen && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      const c = old.cloneNode(true) as HTMLElement;
+      c.className = "tab-body page-out";
+      Object.assign(c.style, { left: `${old.offsetLeft}px`, top: `${old.offsetTop}px`, width: `${old.offsetWidth}px`, height: `${old.offsetHeight}px` });
+      c.style.setProperty("--to", page.current.dir === "fwd" ? "-16px" : "16px");
+      c.inert = true;
+      outgoing.current = c;
+    }
   }
-  // The highlight behind the current tab glides to the next one instead of jumping.
-  const tabsRef = useRef<HTMLDivElement>(null);
-  const [ind, setInd] = useState<{ x: number; w: number; slide: boolean } | null>(null);
   useLayoutEffect(() => {
-    const el = tabsRef.current?.querySelector<HTMLElement>(".tab.on");
-    setInd((p) => (el ? { x: el.offsetLeft, w: el.offsetWidth, slide: !!p } : null));
-  }, [shown, tabs.join(), musicOpen, tool, !!updateLabel]); // eslint-disable-line react-hooks/exhaustive-deps
+    const c = outgoing.current;
+    outgoing.current = null;
+    if (!c || !body.current) return;
+    body.current.before(c); // under the new page
+    const drop = () => c.remove();
+    c.onanimationend = (e) => e.target === c && drop();
+    window.setTimeout(drop, 1000); // in case the animation never runs
+  }, [pageKey]);
+  // The mouse wheel anywhere on the panel, or a sideways swipe, steps one tab per flick: a
+  // flick's trailing events (touchpad momentum) only keep the lock going. Inside a list that
+  // scrolls (Recent, To Do, lyrics...) the wheel scrolls it instead.
+  const wheel = useRef({ acc: 0, last: 0, lockedUntil: 0 });
+  const stepTab = (by: number) => {
+    const next = tabs[tabs.indexOf(shown) + by]; // no wrap at the ends
+    if (!next) return;
+    setTool(null);
+    pickTab(next);
+  };
+  const onPanelWheel = (e: React.WheelEvent) => {
+    if (tabs.length < 2 || musicOpen || tool) return;
+    const sideways = Math.abs(e.deltaX) > Math.abs(e.deltaY);
+    let inList = false;
+    for (let el = e.target as HTMLElement | null; el && el !== e.currentTarget; el = el.parentElement) {
+      if (el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(el).overflowY)) inList = true;
+    }
+    const d = sideways ? e.deltaX : inList ? 0 : e.deltaY;
+    if (!d) return;
+    const w = wheel.current;
+    const now = performance.now();
+    if (now < w.lockedUntil) return void (w.lockedUntil = now + 200);
+    if (now - w.last > 200) w.acc = 0; // a new gesture
+    w.last = now;
+    w.acc += d;
+    if (Math.abs(w.acc) < 40) return;
+    const by = Math.sign(w.acc);
+    w.acc = 0;
+    w.lockedUntil = now + 200;
+    stepTab(by);
+  };
 
   // Toggles (pressed is a boolean), one-shot actions, and pages (tool ids) that open over the tabs.
   const tiles: [string, string, string, boolean | undefined][] = [
@@ -1158,6 +1205,9 @@ export default function App() {
         key={action}
         className={`${cls}${pressed ? " on" : ""}${action === "mic" && pressed ? " warn" : ""}`}
         aria-pressed={pressed}
+        // The quick row is icons only: the name shows on hover and is what's read out.
+        aria-label={cls === "tile" ? undefined : label}
+        title={cls === "tile" ? undefined : label}
         tabIndex={isOpen ? 0 : -1}
         onClick={() => {
           // A toggle plays the way it's going; the state itself follows from Rust.
@@ -1167,9 +1217,9 @@ export default function App() {
       >
         {/* A new key on each tap restarts the icon's one-shot animation. */}
         <span key={play?.n ?? 0} className={`tile-ico${play ? ` play ${play.on ? "to-on" : "to-off"}` : ""}`} data-tool={action}>
-          <Icon d={icon} size={cls === "tile" ? 18 : 14} />
+          <Icon d={icon} size={cls === "tile" ? 18 : 15} />
         </span>
-        <span>{cls === "tile" ? label : (QUICK_LABEL[action] ?? label)}</span>
+        {cls === "tile" && <span>{label}</span>}
       </button>
     );
   };
@@ -1623,9 +1673,10 @@ export default function App() {
 
   return (
     <div
-      className={`island ${mode}${hud ? " wide" : ""}${settings.style === "notch" ? " notch" : bubble ? " bubble" : ""}${tucked && !out ? " tucked" : ""}${moving ? ` ${moving} move-${prefs.move}` : ""} mat-${prefs.material}`}
+      className={`island ${mode}${hud ? " wide" : ""}${settings.style === "notch" ? " notch" : bubble ? " bubble" : ""}${tucked && !out ? " tucked" : ""}${moving ? ` ${moving} move-${prefs.move}` : ""} mat-${prefs.material}${prefs.accent === "glass" ? " accent-glass" : ""}`}
       style={
         {
+          ...surfaceVars(prefs),
           "--tint": tint ?? undefined, // the notch's ears take it too
           "--accent": accentOf(prefs.accent),
           // Tucked, the window sits on the screen's edge; out, the pill drops to the gap (apply_region).
@@ -1708,18 +1759,27 @@ export default function App() {
           {hudEl || peekEl}
         </div>
 
-        <div className="layer panel" aria-hidden={!isOpen}>
+        <div className="layer panel" aria-hidden={!isOpen} onWheel={onPanelWheel}>
           {tabs.length > 1 && !musicOpen && !tool && (
-            <div className="tabs" role="tablist" ref={tabsRef}>
-              {ind && <span className={`tab-ind${ind.slide ? " slide" : ""}`} style={{ transform: `translateX(${ind.x}px)`, width: ind.w }} aria-hidden="true" />}
-              {tabs.map((t) => (
-                <button key={t} role="tab" aria-selected={t === shown} className={`tab${t === shown ? " on" : ""}`} tabIndex={isOpen ? 0 : -1} onClick={() => {
-                    setTool(null);
-                    pickTab(t);
-                  }}>
-                  {TAB_LABEL[t]}
-                </button>
-              ))}
+            // ‹ dots › : the current tab a pill with its name (.tab-name grows in), arrows to step.
+            <div className="tabs">
+              <button className="tab-arrow" aria-label="Previous tab" disabled={shown === tabs[0]} tabIndex={isOpen ? 0 : -1} onClick={() => stepTab(-1)}>
+                <Icon d={ICONS.chevronLeft} size={16} />
+              </button>
+              <div className="tab-dots" role="tablist">
+                {tabs.map((t) => (
+                  <button key={t} role="tab" aria-selected={t === shown} aria-label={TAB_LABEL[t]} title={TAB_LABEL[t]} className={`tab${t === shown ? " on" : ""}`} tabIndex={isOpen ? 0 : -1} onClick={() => {
+                      setTool(null);
+                      pickTab(t);
+                    }}>
+                    <span className="tab-dot" />
+                    <span className="tab-name">{TAB_LABEL[t]}</span>
+                  </button>
+                ))}
+              </div>
+              <button className="tab-arrow" aria-label="Next tab" disabled={shown === tabs[tabs.length - 1]} tabIndex={isOpen ? 0 : -1} onClick={() => stepTab(1)}>
+                <Icon d={ICONS.chevronRight} size={16} />
+              </button>
               {updateLabel && (
                 <button
                   className="update-now"
@@ -1737,7 +1797,7 @@ export default function App() {
               )}
             </div>
           )}
-          <div className={`tab-body${page.current.dir ? ` page-${page.current.dir}` : ""}`} key={pageKey}>
+          <div className={`tab-body${page.current.dir ? ` page-${page.current.dir}` : ""}`} key={pageKey} ref={body}>
             {tool ? (
               <ToolPage tool={tool} ago={fmtAgo} onBack={() => setTool(null)} onDone={() => collapseSoon(0)} />
             ) : shown === "now"

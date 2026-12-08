@@ -3,21 +3,21 @@ import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { parseIcs } from "./ics";
-import { ACCENTS, accentOf, COST, EMPTY_SETTINGS, FEATURES, GROUPS, MATERIALS, MAX_SHORTCUTS, MOVES, PRESETS, prefsOf, SHORTCUTS, STYLES, TAB_LABEL, type Prefs, type Settings as Saved } from "./prefs";
+import { ACCENTS, accentOf, COST, EMPTY_SETTINGS, FEATURES, GROUPS, MATERIALS, MAX_SHORTCUTS, LOOKS, MOVES, PRESETS, prefsOf, SHORTCUTS, STYLES, surfaceVars, TAB_LABEL, type Prefs, type Settings as Saved } from "./prefs";
 import { ICONS, Icon } from "./icons";
 import { Pet } from "./extras";
 import "./settings.css";
 
 // The pages in the sidebar. The words after the title are what the search box also matches.
 const PAGES = [
-  ["look", "Appearance", ICONS.palette, "look style pill notch bubble space gap top open hover click animation motion move screen monitor slide fade pop material glass frosted translucent black rest time clock dot pet accent color colour white green preview"],
+  ["look", "Appearance", ICONS.palette, "look style pill notch bubble space gap top open hover click animation motion move screen monitor slide fade pop material glass frosted translucent see-through transparency opacity frost blur haze black rest time clock dot pet accent color colour white green preview"],
   ["behavior", "Behavior", ICONS.gear, "start windows startup login hide mouse near tuck idle away fullscreen full-screen video youtube browser chrome edge firefox maximized apps click through ctrl screenshots recording sharing"],
   ["features", "Features", ICONS.apps, [...FEATURES, ...PRESETS].map((f) => `${f[1]} ${f[2]}`).join(" ") + ` ${Object.values(GROUPS).join(" ")} lyrics lrclib sets presets all`],
   ["tabs", "Tab order", ICONS.tabs, "tabs order now recent focus agents to do todo tools"],
   ["shortcuts", "Shortcuts", ICONS.calculator, "shortcuts buttons beside left right " + Object.values(SHORTCUTS).join(" ")],
   ["focus", "Focus timer", ICONS.timer, "pomodoro focus break long rounds minutes automatically stopwatch timer"],
   ["calendar", "Calendar", ICONS.calendar, "calendar ics ical google outlook events link"],
-  ["about", "About", ICONS.info, "version github source problem bug update updates check install"],
+  ["about", "About", ICONS.info, "version github source problem bug update updates check install auto automatic automatically"],
 ] as const;
 type Page = (typeof PAGES)[number][0];
 const load = (): Page => {
@@ -94,7 +94,7 @@ function Preview({ style, prefs, pet }: { style: string; prefs: Prefs; pet: bool
   const time = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   const bubble = style === "bubble";
   return (
-    <div className="preview" style={{ "--accent": accentOf(prefs.accent) } as React.CSSProperties}>
+    <div className="preview" style={{ "--accent": accentOf(prefs.accent), ...surfaceVars(prefs) } as React.CSSProperties}>
       <div key={run} className={`pv-pill ${style} m-${prefs.material}${run ? ` pv-${prefs.move}` : ""}`} aria-label="Preview of the island" role="img">
         {!bubble && <span className="pv-slot">{pet && <Pet mood="idle" />}</span>}
         {!bubble && <span className="pv-time">{prefs.showTime ? time : ""}</span>}
@@ -241,7 +241,7 @@ export default function Settings() {
         <div className="looks" role="radiogroup" aria-label="Material">
           {MATERIALS.map(([id, label, help]) => (
             <label key={id} className={`look${prefs.material === id ? " on" : ""}`}>
-              <input type="radio" name="material" className="sr" checked={prefs.material === id} onChange={() => savePrefs({ material: id })} />
+              <input type="radio" name="material" className="sr" checked={prefs.material === id} onChange={() => savePrefs({ material: id, seeThrough: null, frost: null })} />
               <span className={`look-art mat-art ${style} m-${id}`} aria-hidden="true">
                 <span />
               </span>
@@ -250,6 +250,31 @@ export default function Settings() {
             </label>
           ))}
         </div>
+        {prefs.material !== "black" && (
+          <div className="card">
+            {/* The island follows as you drag; the preview above shows it too. */}
+            <Row label="See-through" help="How much of what's behind shows">
+              <input
+                type="range"
+                min={0}
+                max={100}
+                aria-label="See-through"
+                value={prefs.seeThrough ?? LOOKS[prefs.material].see}
+                onChange={(e) => savePrefs({ seeThrough: Number(e.target.value) })}
+              />
+            </Row>
+            <Row label="Frost" help="Clear glass to a milky haze">
+              <input
+                type="range"
+                min={0}
+                max={100}
+                aria-label="Frost"
+                value={prefs.frost ?? LOOKS[prefs.material].frost}
+                onChange={(e) => savePrefs({ frost: Number(e.target.value) })}
+              />
+            </Row>
+          </div>
+        )}
         <div className="card">
           <Row label="Space above the island" help={style === "notch" ? "None: the notch sits on the edge" : `${saved.top_gap ?? 6} px`}>
             <input
@@ -300,7 +325,7 @@ export default function Settings() {
               {ACCENTS.map(([id, label, color]) => (
                 <label key={id} className={prefs.accent === id ? "on" : ""} title={label}>
                   <input type="radio" name="accent" className="sr" checked={prefs.accent === id} onChange={() => savePrefs({ accent: id })} aria-label={label} />
-                  <span style={{ background: color }} />
+                  <span className={`swatch-${id}`} style={id === "glass" ? undefined : { background: color }} />
                 </label>
               ))}
             </div>
@@ -595,6 +620,14 @@ export default function Settings() {
               </button>
             )}
           </Row>
+        )}
+        {update && (
+          <Switch
+            label="Install updates automatically"
+            help="When a new version is found, Pulo installs it and restarts, but only while the island is closed"
+            checked={prefs.autoUpdate}
+            onChange={(on) => savePrefs({ autoUpdate: on })}
+          />
         )}
         <Row label="Source code" help="github.com/PatriusCastro/pulo">
           <button type="button" onClick={() => invoke("open_path", { path: "https://github.com/PatriusCastro/pulo" })}>

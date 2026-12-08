@@ -81,11 +81,23 @@ export const MATERIALS = [
   ["frosted", "Frosted", "Softer, with a fine grain"],
 ] as const;
 
+/** Where the See-through and Frost sliders start for each see-through material (0-100). */
+export const LOOKS = { glass: { see: 58, frost: 0 }, frosted: { see: 25, frost: 50 } } as const;
+/** The sliders as the CSS variables materials.css reads (same numbers as its fallbacks). */
+export function surfaceVars(p: Prefs): Record<string, number> {
+  if (p.material === "black") return {};
+  const d = LOOKS[p.material];
+  // Never fully clear: white text needs some dark behind it over white windows.
+  return { "--alpha": 0.95 - (p.seeThrough ?? d.see) * 0.006, "--haze": (p.frost ?? d.frost) * 0.002 };
+}
+
 /** The island's accent (--accent): kept to white and green. Each takes dark text. (No grey:
- *  it matched --dim, so switched-on icons read as off.) */
+ *  it matched --dim, so switched-on icons read as off.) Soft glass is white whose solid fills
+ *  (switches, Update now, ticked to-dos) turn to soft glass too (.accent-glass in island.css). */
 export const ACCENTS = [
   ["white", "White", "#f5f5f5"],
   ["green", "Green", "#3ddc84"],
+  ["glass", "Soft glass", "#f5f5f5"],
 ] as const;
 export const accentOf = (id: string) => ACCENTS.find((a) => a[0] === id)?.[2] ?? ACCENTS[0][2];
 
@@ -93,11 +105,14 @@ export type Prefs = {
   openOn: "click" | "hover"; // click: hovering only peeks; hover: hovering opens it fully
   move: (typeof MOVES)[number][0];
   material: (typeof MATERIALS)[number][0];
+  seeThrough: number | null; // 0-100; null: the material's own (LOOKS)
+  frost: number | null;
   accent: (typeof ACCENTS)[number][0];
   // The resting pill's time and dot (the pet is its own feature). Alerts show regardless.
   showTime: boolean;
   showDot: boolean;
   idleTuck: boolean; // tuck into the top edge after a minute untouched
+  autoUpdate: boolean; // install a found update by itself, once the island is closed (update.rs)
   left: string[];
   right: string[];
   tabs: Tab[];
@@ -108,10 +123,13 @@ export const DEFAULT_PREFS: Prefs = {
   openOn: "click",
   move: "slide",
   material: "black",
+  seeThrough: null,
+  frost: null,
   accent: "white",
   showTime: true,
   showDot: true,
   idleTuck: false,
+  autoUpdate: false,
   left: ["settings", "mixer", "task_manager"],
   right: ["calculator", "screenshot", "explorer", "clipboard"],
   tabs: TABS,
@@ -135,6 +153,8 @@ export type Settings = {
 };
 export const EMPTY_SETTINGS: Settings = { calendar_url: "", lyrics: false, off: [], ui: null };
 
+const pct = (v: unknown) => (typeof v === "number" && v >= 0 && v <= 100 ? v : null);
+
 /** Saved preferences on top of the defaults, dropping shortcuts that no longer exist. */
 export function prefsOf(s: Settings): Prefs {
   const ui = s.ui ?? {};
@@ -144,10 +164,13 @@ export function prefsOf(s: Settings): Prefs {
     openOn: ui.openOn === "hover" ? "hover" : "click",
     move: MOVES.find(([id]) => id === ui.move)?.[0] ?? "slide",
     material: MATERIALS.find(([id]) => id === ui.material)?.[0] ?? "black",
+    seeThrough: pct(ui.seeThrough),
+    frost: pct(ui.frost),
     accent: ACCENTS.find(([id]) => id === ui.accent)?.[0] ?? "white",
     showTime: ui.showTime !== false,
     showDot: ui.showDot !== false,
     idleTuck: ui.idleTuck === true,
+    autoUpdate: ui.autoUpdate === true,
     left: pick(ui.left, DEFAULT_PREFS.left),
     right: pick(ui.right, DEFAULT_PREFS.right),
     // Saved order first, then any tab added since.

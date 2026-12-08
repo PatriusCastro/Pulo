@@ -1,3 +1,4 @@
+@import "./materials.css";
 :root {
   --bg: #f3f3f5;
   --card: #ffffff;
@@ -342,17 +343,11 @@ select:focus-visible,
   width: 18px;
 }
 .m-glass > span,
-.pv-pill.m-glass {
-  background: linear-gradient(to bottom, rgba(255, 255, 255, 0.18), transparent 45%, rgba(0, 0, 0, 0.14)), rgba(14, 14, 16, 0.6);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), inset 0 0 0 1px rgba(255, 255, 255, 0.12);
-}
+.pv-pill.m-glass,
 .m-frosted > span,
 .pv-pill.m-frosted {
-  background:
-    linear-gradient(to bottom, rgba(255, 255, 255, 0.08), transparent 50%),
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 .07 0'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)'/%3E%3C/svg%3E"),
-    rgba(30, 30, 34, 0.84);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+  background: var(--sheen), var(--surface);
+  box-shadow: var(--rim);
 }
 
 /* Features: a tally, the sets, then a card per group with its own count. */
@@ -834,4 +829,9 @@ input[type="url"] {
   height: 18px;
   border-radius: 50%;
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.25);
+}
+/* Soft glass: a lit pane over the island's black, so it reads in light Settings too. */
+.swatches .swatch-glass {
+  background: linear-gradient(to bottom, rgba(255, 255, 255, 0.45), rgba(255, 255, 255, 0.08) 65%), #2c2c32;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.6), inset 0 0 0 1px rgba(255, 255, 255, 0.18), 0 1px 2px rgba(0, 0, 0, 0.35);
 }

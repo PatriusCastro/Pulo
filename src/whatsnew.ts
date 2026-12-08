@@ -3,6 +3,16 @@
 
 export const NOTES: [version: string, items: string[]][] = [
   [
+    "0.1.9",
+    [
+      "Glass and Frosted look clearer, with See-through and Frost sliders to set them your way",
+      "Tabs are dots now: scroll the mouse wheel over the island or use the arrows to switch",
+      "Soft glass buttons, and a Soft glass accent that makes the whole island glass",
+      "A simpler Now tab, with small round buttons",
+      "Install updates automatically, while the island is closed (Settings > About)",
+    ],
+  ],
+  [
     "0.1.8",
     [
       "Update now: install an update from the island, then see what's new",

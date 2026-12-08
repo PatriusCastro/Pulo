@@ -1,0 +1,30 @@
+/* The see-through surfaces, shared by the island (.mat-*) and the Settings previews (.m-*).
+   --alpha (how solid) and --haze (how frosted) come from the See-through and Frost sliders
+   (surfaceVars in prefs.ts); the fallbacks here are the same defaults. No real blur: Windows'
+   blur fills the whole window (not just its rounded region) and drops its transparency. */
+
+/* Glass: clear and dark, with a rim like WinGlass's, bright along the top, a catch-light
+   along the bottom and a faint inner glow for thickness. */
+.mat-glass,
+.m-glass {
+  --surface: rgba(14, 14, 16, var(--alpha, 0.6)); /* much clearer and white text fades over white windows */
+  /* Light from above and a little shade below give it depth: over a white window, a flat
+     tint read as a grey pill rather than glass. */
+  --sheen: radial-gradient(120% 90% at 25% 0%, rgba(255, 255, 255, var(--haze, 0)), transparent 70%),
+    linear-gradient(rgba(255, 255, 255, calc(var(--haze, 0) * 0.4)) 0 0),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.03) 40%, transparent 60%, rgba(0, 0, 0, 0.16));
+  --rim: inset 0 1px 0 rgba(255, 255, 255, 0.45), inset 0 -1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.1), inset 0 0 14px rgba(255, 255, 255, 0.07);
+  --dim: rgba(245, 245, 245, 0.78); /* .55 read as grey on grey over white windows */
+}
+/* Frosted: milky and soft, light pooling from the top, with a fine grain. */
+.mat-frosted,
+.m-frosted {
+  --surface: rgba(40, 40, 46, var(--alpha, 0.8));
+  --sheen: radial-gradient(120% 90% at 25% 0%, rgba(255, 255, 255, var(--haze, 0.1)), transparent 70%),
+    linear-gradient(rgba(255, 255, 255, calc(var(--haze, 0.1) * 0.4)) 0 0),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 .07 0'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)'/%3E%3C/svg%3E");
+  --rim: inset 0 1px 0 rgba(255, 255, 255, 0.3), inset 0 -1px 0 rgba(255, 255, 255, 0.08),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 0 18px rgba(255, 255, 255, 0.06);
+  --dim: rgba(245, 245, 245, 0.72);
+}

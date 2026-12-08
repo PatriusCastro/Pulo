@@ -7,6 +7,8 @@ export const ICONS = {
   pause: "M6 5h4v14H6zm8 0h4v14h-4z",
   music: "M12 3v10.6A4 4 0 1 0 14 17V7h4V3z",
   back: "M20 11H7.8l5.6-5.6L12 4l-8 8 8 8 1.4-1.4L7.8 13H20z",
+  chevronLeft: "M15.4 7.4 14 6l-6 6 6 6 1.4-1.4-4.6-4.6z",
+  chevronRight: "M10 6 8.6 7.4l4.6 4.6-4.6 4.6L10 18l6-6z",
   shuffle: "M10.6 9.2 5.4 4 4 5.4l5.2 5.2zM14.5 4l2 2L4 18.6 5.4 20 18 7.5l2 2V4zm.3 9.4-1.4 1.4 3.1 3.1-2 2H20v-5.5l-2 2z",
   repeat: "M7 7h10v3l4-4-4-4v3H5v6h2zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2z",
   repeatOne: "M7 7h10v3l4-4-4-4v3H5v6h2zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2zm-4-2V9h-1l-2 1v1h1.5v4z",

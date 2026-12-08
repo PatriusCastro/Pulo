@@ -177,6 +177,7 @@ export function NumInput(p: { value: number; min: number; max: number; label: st
         }
       }}
       onWheel={(e) => {
+        e.stopPropagation(); // this wheel is the number's, not the panel's (tab switching)
         const n = clamp((text === null ? p.value : Number(shown || p.value)) + (e.deltaY < 0 ? 1 : -1) * (e.shiftKey ? 5 : 1));
         if (text === null) n !== p.value && p.onSet(n);
         else setText(String(n));

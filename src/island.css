@@ -1,3 +1,4 @@
+@import "./materials.css";
 :root {
   --fg: #f5f5f5;
   --dim: rgba(245, 245, 245, 0.55);
@@ -12,23 +13,39 @@
   --surface: #000;
   --sheen: none;
 }
-/* Glass: clear and dark, with a light rim, like glass catching the light. */
-.mat-glass {
-  --surface: rgba(14, 14, 16, 0.6); /* any clearer and white text fades over white windows */
-  /* Light from above and a little shade below give it depth: over a white window, a flat
-     tint read as a grey pill rather than glass. */
-  --sheen: linear-gradient(to bottom, rgba(255, 255, 255, 0.18), transparent 45%, rgba(0, 0, 0, 0.14));
-  --rim: inset 0 1px 0 rgba(255, 255, 255, 0.3), inset 0 0 0 1px rgba(255, 255, 255, 0.12);
-  --dim: rgba(245, 245, 245, 0.78); /* .55 read as grey on grey over white windows */
+/* On .island, not :root: it's where App.tsx sets --accent, and a variable built from another
+   takes that one's value where it's declared. */
+.island {
+  /* Soft glass: how a button that's on, or the main one on a page, stands out. A raised pane
+     tinted with the accent (white or green) and lit along its top, like the current tab,
+     instead of a solid white or green fill. Off buttons stay flat chips. */
+  --soft: color-mix(in srgb, var(--accent) 24%, transparent);
+  --soft-hover: color-mix(in srgb, var(--accent) 34%, transparent);
+  --soft-rim: inset 0 1px 0 rgba(255, 255, 255, 0.3), inset 0 0 0 1px rgba(255, 255, 255, 0.1), 0 1px 4px rgba(0, 0, 0, 0.45);
 }
-/* Frosted: fewer details show through, softened by a fine grain. No real blur: Windows would
-   blur a box the size of the open island while the pill animates inside it. */
-.mat-frosted {
-  --surface: rgba(30, 30, 34, 0.84);
-  --sheen: linear-gradient(to bottom, rgba(255, 255, 255, 0.08), transparent 50%),
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 .07 0'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)'/%3E%3C/svg%3E");
-  --rim: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
-  --dim: rgba(245, 245, 245, 0.7);
+.controls .play,
+.pomo-edit-btn.on,
+.pomo-controls .pomo-play,
+.timer-length .chip.on,
+.quick-btn.on,
+.tile.on,
+.shortcut.on,
+.key.equals,
+.tool .chip.on,
+.seg-thumb,
+.todo-enter {
+  background: var(--soft);
+  color: var(--fg);
+  box-shadow: var(--soft-rim);
+}
+.controls .play:hover,
+.pomo-controls .pomo-play:hover,
+.quick-btn.on:hover,
+.tile.on:hover,
+.shortcut.on:hover,
+.key.equals:hover,
+.todo-enter:hover {
+  background: var(--soft-hover);
 }
 .mat-glass .pill:not(.tinted),
 .mat-frosted .pill:not(.tinted),
@@ -683,11 +700,6 @@ button:focus-visible {
 .controls .play {
   width: 40px;
   height: 40px;
-  background: var(--fg);
-  color: #000;
-}
-.controls .play:hover {
-  background: #fff;
 }
 .progress-row,
 .music-row {
@@ -937,50 +949,88 @@ button:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* tabs */
+/* tabs: a row of dots, the current tab a soft-glass pill with its name. The pill grows and the
+   name fades in, so switching reads as the pill moving over. Wheel over the dots or swipe
+   sideways to step through them (onPanelWheel in App.tsx); each dot names itself on hover. */
 .tabs {
-  position: relative;
   display: flex;
   justify-content: center;
-  gap: 4px;
+  align-items: center;
+  gap: 6px;
   flex: none;
+  height: 22px;
+}
+.tab-dots {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+/* ‹ and ›: quiet until hovered; dimmer still at the ends, where there's nowhere to go. */
+.tab-arrow {
+  width: 22px;
+  height: 22px;
+  color: var(--dim);
+  transition: color calc(0.2s * var(--pace)) ease, opacity calc(0.2s * var(--pace)) ease;
+}
+.tab-arrow:hover {
+  color: var(--fg);
+}
+.tab-arrow:disabled {
+  opacity: 0.25;
+  background: none;
 }
 .tab {
-  position: relative; /* above the highlight */
-  padding: 3px 12px;
+  height: 22px;
+  min-width: 22px;
+  padding: 0 8px;
+  box-sizing: border-box;
   font-size: 12px;
+  font-weight: 500;
   color: var(--dim);
-  transition: color calc(0.2s * var(--pace)) ease;
+  transition:
+    background-color calc(0.25s * var(--pace)) ease,
+    box-shadow calc(0.25s * var(--pace)) ease,
+    color calc(0.2s * var(--pace)) ease;
+}
+.tab:hover {
+  background: none;
+  color: var(--fg);
 }
 .tab.on {
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 1px 3px rgba(0, 0, 0, 0.45);
   color: var(--fg);
-  font-weight: 600;
 }
-.tab.on:hover {
-  background: none; /* the highlight is already behind it */
-}
-/* The current tab's highlight, measured and moved by App.tsx: it glides between tabs. */
-.tab-ind {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  border-radius: 999px;
-  background: var(--chip);
-}
-.tab-ind.slide {
+.tab-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
   transition:
-    transform calc(0.3s * var(--pace)) var(--morph),
-    width calc(0.3s * var(--pace)) var(--morph);
+    width calc(0.3s * var(--pace)) var(--morph),
+    opacity calc(0.15s * var(--pace)) ease;
 }
-/* Update now: an accent pill after the tabs while an update is ready (App.tsx). The tabs
-   pull together to make room for it beside all six. */
-.tabs:has(.update-now) {
-  gap: 0;
+.tab:hover .tab-dot {
+  transform: scale(1.3);
 }
-.tabs:has(.update-now) .tab {
-  padding-inline: 7px;
+.tab-name {
+  max-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  opacity: 0;
+  transition:
+    max-width calc(0.3s * var(--pace)) var(--morph),
+    opacity calc(0.2s * var(--pace)) ease;
 }
+.tab.on .tab-dot {
+  width: 0;
+  opacity: 0;
+}
+.tab.on .tab-name {
+  max-width: 64px;
+  opacity: 1;
+}
+/* Update now: an accent pill after the tab arrows while an update is ready (App.tsx). */
 .update-now {
   flex: none;
   display: inline-flex;
@@ -1011,22 +1061,45 @@ button:focus-visible {
 }
 /* A new page slides in from the side it's on (page-fwd / page-back, set in App.tsx). Once,
    on the compositor: nothing keeps running afterwards. */
-.page-fwd {
-  animation: page-fwd calc(0.3s * var(--pace)) var(--morph);
+/* The fade is quicker than the slide so the page is readable at once, while the old page
+   (a still copy, .page-out, App.tsx) slides off the other way: no empty frame between them. */
+.page-fwd,
+.page-back {
+  animation:
+    page-in calc(0.16s * var(--pace)) ease-out calc(0.05s * var(--pace)) backwards, /* once the old one is mostly gone */
+    page-fwd calc(0.3s * var(--pace)) var(--morph);
 }
 .page-back {
-  animation: page-back calc(0.3s * var(--pace)) var(--morph);
+  animation-name: page-in, page-back;
+}
+@keyframes page-in {
+  from {
+    opacity: 0;
+  }
 }
 @keyframes page-fwd {
   from {
-    opacity: 0;
     transform: translateX(16px);
   }
 }
 @keyframes page-back {
   from {
-    opacity: 0;
     transform: translateX(-16px);
+  }
+}
+.page-out {
+  position: absolute;
+  pointer-events: none;
+  animation: page-out calc(0.09s * var(--pace)) ease-out forwards;
+}
+.page-out * {
+  animation: none !important; /* the copy's song, tiles etc. mustn't replay their entrances */
+  transition: none !important;
+}
+@keyframes page-out {
+  to {
+    opacity: 0;
+    transform: translateX(var(--to));
   }
 }
 
@@ -1107,10 +1180,6 @@ button:focus-visible {
 .pomo-edit-btn:hover {
   background: rgba(255, 255, 255, 0.16);
 }
-.pomo-edit-btn.on {
-  background: var(--accent);
-  color: #000;
-}
 .pomo-edit {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1177,23 +1246,20 @@ button:focus-visible {
 .pomo-controls button:hover {
   color: var(--fg);
 }
-/* Start in the phase's colour; while running it turns white, like the music player's. */
+/* Start tinted with the phase's colour; while running it turns plain white glass. */
 .pomo-controls .pomo-play {
   width: 52px;
   height: 52px;
-  color: #000;
-  background: var(--accent);
   transition: transform 0.12s ease;
 }
 .pomo-controls .pomo-play.break {
-  background: #5ac8fa;
+  background: color-mix(in srgb, #5ac8fa 30%, transparent);
 }
 .pomo-controls .pomo-play.running {
-  background: var(--fg);
+  background: rgba(255, 255, 255, 0.2);
 }
 .pomo-controls .pomo-play:hover {
-  color: #000;
-  filter: brightness(1.1);
+  filter: brightness(1.15);
 }
 .pomo-play:active {
   transform: scale(0.92);
@@ -1249,10 +1315,6 @@ button:focus-visible {
 }
 .timer-length .chip:hover {
   background: rgba(255, 255, 255, 0.2);
-}
-.timer-length .chip.on {
-  background: rgba(255, 255, 255, 0.85);
-  color: #111;
 }
 .seg::before {
   content: "";
@@ -1662,56 +1724,35 @@ button.bar:hover {
     animation: none !important;
   }
 }
-/* Now: four switches from Tools in a row of chips, between the song (or clock) and the bar. */
+/* Now: four switches from Tools as a small centred cluster of round icons, between the song
+   (or clock) and the bar. Their names show on hover (title). Same 28 px row as before. */
 .quick {
   flex: none;
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 6px;
+  display: flex;
+  justify-content: center;
+  gap: 12px;
   margin-top: 8px;
 }
 .quick-btn {
+  width: 28px;
   height: 28px;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 0 8px;
-  border-radius: 14px;
-  background: var(--chip);
-  font-size: 11px;
-  white-space: nowrap;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--dim);
   transition:
     background-color 0.2s ease,
     color 0.2s ease;
 }
-.quick-btn > span:last-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .quick-btn:hover {
   background: rgba(255, 255, 255, 0.16);
-}
-.quick-btn.on {
-  background: var(--accent);
-  color: #000;
-}
-.quick-btn.on:hover {
-  background: color-mix(in srgb, var(--accent) 85%, black);
+  color: var(--fg);
 }
 .quick-btn.warn {
   background: rgba(255, 107, 94, 0.2);
   color: #ff6b5e;
 }
-/* Solid, so on reads apart from off in any accent (a white tint barely shows on the chip). */
-.tile.on {
-  background: var(--accent);
-  color: #000;
-}
-.tile.on:hover {
-  background: color-mix(in srgb, var(--accent) 85%, black);
-}
+/* On is soft glass (--soft): raised and lit, so it reads apart from the flat off chips in any
+   accent, where a plain white tint barely showed. */
 .tile.warn {
   background: rgba(255, 107, 94, 0.2);
   color: #ff6b5e;
@@ -1805,7 +1846,9 @@ button.bar:hover {
   .art {
     animation: none;
   }
-  .tab-ind.slide,
+  .tab,
+  .tab-dot,
+  .tab-name,
   .art-btn,
   .controls button,
   .slider,
@@ -1827,10 +1870,6 @@ button.bar:hover {
   gap: 40px; /* MARQUEE_GAP */
 }
 /* ---------- shortcut pages (IslandTools.tsx): clipboard, calculator, mixer, screenshot ---------- */
-.shortcut.on {
-  background: var(--fg);
-  color: #000;
-}
 .tool {
   flex: 1;
   min-height: 0;
@@ -2060,10 +2099,6 @@ button.bar:hover {
 .key.op:hover {
   background: #ffb340;
 }
-.key.equals {
-  background: var(--accent);
-  color: #000;
-}
 
 /* Mixer: the speakers first, then each app playing sound. */
 .mix-list {
@@ -2193,10 +2228,6 @@ button.bar:hover {
 }
 .tool .chip:hover {
   background: rgba(255, 255, 255, 0.16);
-}
-.tool .chip.on {
-  background: rgba(255, 255, 255, 0.85);
-  color: #111;
 }
 .chips {
   display: flex;
@@ -2407,7 +2438,6 @@ button.bar:hover {
   left: 2px;
   width: calc((100% - 4px) / var(--n));
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.85);
   transform: translateX(calc(100% * var(--i)));
   transition: transform 0.35s var(--morph);
 }
@@ -2427,7 +2457,7 @@ button.bar:hover {
   color: var(--fg);
 }
 .seg-slide button.on {
-  color: #111;
+  color: var(--fg);
 }
 .power-timer {
   flex: none;
@@ -2602,14 +2632,8 @@ button.bar:hover {
 .todo-enter {
   padding: 3px 10px;
   border-radius: 7px;
-  background: var(--accent);
-  color: #000;
   font-size: 11px;
   font-weight: 600;
-}
-.todo-enter:hover {
-  background: var(--accent);
-  filter: brightness(1.1);
 }
 .todo-list {
   flex: 1;
@@ -2667,6 +2691,26 @@ button.bar:hover {
 .todo-row.done .todo-box {
   border-color: var(--accent);
   background: var(--accent);
+}
+/* The Soft glass accent (prefs.ts): what's otherwise filled solid with the accent is soft glass,
+   with a white mark on it instead of a dark one. */
+.accent-glass .toggle-row.on .switch,
+.accent-glass .update-now,
+.accent-glass .todo-row.done .todo-box {
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.26);
+  box-shadow: var(--soft-rim);
+  color: var(--fg);
+}
+.accent-glass .update-now:hover {
+  background: var(--soft-hover);
+}
+.accent-glass .toggle-row.on .switch {
+  background: rgba(255, 255, 255, 0.45); /* an off switch is already 0.18 white: on needs clearly more */
+}
+.accent-glass .toggle-row.on .switch::after {
+  background: var(--fg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
 }
 .todo-text {
   min-width: 0;

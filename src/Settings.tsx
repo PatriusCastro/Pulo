@@ -3,10 +3,14 @@ import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { parseIcs } from "./ics";
-import { ACCENTS, accentOf, COST, EMPTY_SETTINGS, FEATURES, GROUPS, MATERIALS, MAX_SHORTCUTS, LOOKS, MOVES, PRESETS, prefsOf, TASKBAR_DEFAULTS, SHORTCUTS, STYLES, surfaceVars, TAB_LABEL, type Prefs, type Settings as Saved } from "./prefs";
+import { ACCENTS, accentOf, COST, EMPTY_SETTINGS, FEATURES, GROUPS, MATERIALS, MAX_SHORTCUTS, LOOKS, MOVES, PRESETS, prefsOf, TASKBAR_DEFAULTS, SHORTCUTS, STYLES, surfaceVars, TAB_LABEL, type Prefs, type Settings as Saved, type TaskbarStyle } from "./prefs";
 import { ICONS, Icon } from "./icons";
 import { Pet } from "./extras";
 import "./settings.css";
+
+// In Pulo the window has Windows' acrylic behind it (lib.rs open_window), so the page leaves its
+// background clear; in a plain browser it keeps its own.
+if ("__TAURI_INTERNALS__" in window) document.documentElement.classList.add("backdrop");
 
 // The pages in the sidebar. The words after the title are what the search box also matches.
 const PAGES = [
@@ -108,6 +112,50 @@ function Preview({ style, prefs, pet }: { style: string; prefs: Prefs; pet: bool
   );
 }
 
+const APP_COLORS = ["#2f7bf6", "#f5a524", "#22b07d", "#8b5cf6", "#e5484d", "#12a4b8", "#eab308"];
+
+/** The dock as the choices below set it, at its real size, along the bottom of half a picture and
+ *  half a white window. The third icon shows what hovering does. Figures as in tap/tap.cpp. */
+function DockPreview({ bar, size }: { bar: TaskbarStyle; size: number }) {
+  const s = size / 100;
+  const ph = Math.min(Math.max(40 * s, 24), 46);
+  const a = bar.tint / 100;
+  const grow = (i: number) => {
+    const d = Math.abs(i - 2);
+    return bar.glide || d >= 2.5 ? 1 : Math.min(1 + ((bar.magnify / 100) * (Math.cos((Math.PI * d) / 2.5) + 1)) / 2, 1.8 / s);
+  };
+  const vars = {
+    "--glass": bar.dark ? `rgba(12, 12, 14, ${a})` : `rgba(236, 236, 240, ${a})`,
+    "--rim": bar.dark ? "rgba(255, 255, 255, 0.28)" : "rgba(255, 255, 255, 0.67)",
+    "--ph": `${ph}px`,
+    "--icon": `${24 * s}px`,
+    "--btn": `${44 * s}px`,
+    "--tile": `${Math.min(24 * s + 12, ph - 6)}px`,
+  } as React.CSSProperties;
+  return (
+    <div className="dock-preview" style={vars} role="img" aria-label="Preview of the dock">
+      <div className={`dp-pill${bar.blur ? " blur" : ""}`}>
+        {APP_COLORS.map((c, i) => (
+          <span key={c} className="dp-btn">
+            {bar.glide && i === 2 && <span className="dp-tile" />}
+            <span
+              className="dp-icon"
+              style={{
+                background: c,
+                transformOrigin: bar.glide ? "50% 50%" : "50% 100%",
+                transform: bar.glide && i === 2 ? "rotate(9deg)" : `scale(${grow(i)})`,
+              }}
+            />
+            {i < 4 && <span className="dp-dot" />}
+          </span>
+        ))}
+        <span className="dp-handle" />
+      </div>
+      <div className={`dp-pill dp-tray${bar.blur ? " blur" : ""}`}>9:41 AM</div>
+    </div>
+  );
+}
+
 export default function Settings() {
   const [saved, setSaved] = useState<Saved>(EMPTY_SETTINGS);
   const prefs = useMemo(() => prefsOf(saved), [saved]);
@@ -202,6 +250,11 @@ export default function Settings() {
     setSaved((s) => ({ ...s, taskbar: { ...bar, ...patch } }));
     invoke("set_taskbar", patch);
   };
+  // Icon size lives with the dock (it saves it when its handle is dragged), not in settings.json.
+  const [dockSize, setDockSize] = useState(100);
+  useEffect(() => {
+    invoke<number>("dock_size").then(setDockSize, () => {});
+  }, []);
 
   const [page, setPage] = useState<Page>(load);
   const [query, setQuery] = useState("");
@@ -355,66 +408,70 @@ export default function Settings() {
         <div className="card">
           <Switch
             label="Glass dock taskbar"
-            help="Your taskbar as a glass shelf, with the tray and clock in their own pill. Pulo puts the normal taskbar back when it quits"
+            help="Turns your taskbar into a glass dock, with the tray and clock in their own pill. The normal taskbar comes back when Pulo quits."
             checked={bar.on}
             onChange={(on) => setTaskbar({ on })}
           />
         </div>
-        <div className="card">
-          <Row label="Glass" help={bar.dark ? "Dark, like a terminal's blurred background" : "Frosted white, like the macOS dock"}>
-            <div className="seg" role="radiogroup" aria-label="Glass">
-              {([true, false] as const).map((d) => (
-                <label key={String(d)} className={bar.dark === d ? "on" : ""}>
-                  <input type="radio" name="glass" className="sr" disabled={!bar.on} checked={bar.dark === d} onChange={() => setTaskbar({ dark: d })} />
-                  {d ? "Dark" : "Light"}
-                </label>
-              ))}
-            </div>
-          </Row>
-          <Row label="Tint" help={`${bar.tint}%: more hides what's behind, for clearer icons and clock`}>
-            <input
-              type="range"
-              min={30}
-              max={95}
-              step={5}
-              aria-label="Tint"
-              disabled={!bar.on}
-              value={bar.tint}
-              onChange={(e) => setTaskbar({ tint: Number(e.target.value) })}
+        {/* Everything below only means something with the dock on: one switch disables it all. */}
+        <fieldset className="deps" disabled={!bar.on}>
+          <legend className="sr">Dock options</legend>
+          <DockPreview bar={bar} size={dockSize} />
+          <h3 className="group-title">Look</h3>
+          <div className="card">
+            <Row label="Glass" help={bar.dark ? "Dark, like a terminal's blurred background" : "Frosted white, like the macOS dock"}>
+              <div className="seg" role="radiogroup" aria-label="Glass">
+                {([true, false] as const).map((d) => (
+                  <label key={String(d)} className={bar.dark === d ? "on" : ""}>
+                    <input type="radio" name="glass" className="sr" checked={bar.dark === d} onChange={() => setTaskbar({ dark: d })} />
+                    {d ? "Dark" : "Light"}
+                  </label>
+                ))}
+              </div>
+            </Row>
+            <Row label="Tint" help={`${bar.tint}%. Higher hides more of what's behind, so icons and the clock stand out`}>
+              <input type="range" min={30} max={95} step={5} aria-label="Tint" value={bar.tint} onChange={(e) => setTaskbar({ tint: Number(e.target.value) })} />
+            </Row>
+            <Row label="Icon size" help={`${dockSize}%. You can also drag the line at the dock's right end up or down`}>
+              <input
+                type="range"
+                min={75}
+                max={133}
+                aria-label="Icon size"
+                value={dockSize}
+                onChange={(e) => {
+                  const size = Number(e.target.value);
+                  setDockSize(size);
+                  invoke("set_dock_size", { size });
+                }}
+              />
+            </Row>
+            <Switch
+              label="Blur what's behind"
+              help="Real frosted glass. While it's on, screenshots and screen sharing leave the taskbar out."
+              checked={bar.blur}
+              onChange={(blur) => setTaskbar({ blur })}
             />
-          </Row>
-          <Row label="On hover" help={bar.glide ? "A glass tile glides to the icon under the mouse" : "Icons grow under the mouse, as on a Mac"}>
-            <div className="seg" role="radiogroup" aria-label="On hover">
-              {([true, false] as const).map((g) => (
-                <label key={String(g)} className={bar.glide === g ? "on" : ""}>
-                  <input type="radio" name="hover" className="sr" disabled={!bar.on} checked={bar.glide === g} onChange={() => setTaskbar({ glide: g })} />
-                  {g ? "Glide" : "Magnify"}
-                </label>
-              ))}
-            </div>
-          </Row>
-          {!bar.glide && (
-          <Row label="Magnification" help={bar.magnify ? `Icons grow up to ${bar.magnify}% under the mouse` : "Off"}>
-            <input
-              type="range"
-              min={0}
-              max={60}
-              step={5}
-              aria-label="Magnification"
-              disabled={!bar.on}
-              value={bar.magnify}
-              onChange={(e) => setTaskbar({ magnify: Number(e.target.value) })}
-            />
-          </Row>
-          )}
-          <Switch
-            label="Blur what's behind"
-            help="Real frosted glass. Screenshots and screen sharing then leave the taskbar out, as with WinGlass"
-            checked={bar.blur}
-            disabled={!bar.on}
-            onChange={(blur) => setTaskbar({ blur })}
-          />
-        </div>
+          </div>
+          <h3 className="group-title">Hover</h3>
+          <div className="card">
+            <Row label="On hover" help={bar.glide ? "A glass tile glides to the icon under the mouse, and the icon tilts" : "Icons grow under the mouse, as on a Mac"}>
+              <div className="seg" role="radiogroup" aria-label="On hover">
+                {([true, false] as const).map((g) => (
+                  <label key={String(g)} className={bar.glide === g ? "on" : ""}>
+                    <input type="radio" name="hover" className="sr" checked={bar.glide === g} onChange={() => setTaskbar({ glide: g })} />
+                    {g ? "Glide" : "Magnify"}
+                  </label>
+                ))}
+              </div>
+            </Row>
+            {!bar.glide && (
+              <Row label="Magnification" help={bar.magnify ? `Icons grow up to ${bar.magnify}% under the mouse` : "Off"}>
+                <input type="range" min={0} max={60} step={5} aria-label="Magnification" value={bar.magnify} onChange={(e) => setTaskbar({ magnify: Number(e.target.value) })} />
+              </Row>
+            )}
+          </div>
+        </fieldset>
       </>
     ),
     behavior: (

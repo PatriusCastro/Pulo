@@ -13,6 +13,9 @@
   --accent: #1b1b1f;
   --on-accent: #ffffff;
   --error: #b42318;
+  /* The track of a two-way choice, and its chosen side. */
+  --well: var(--bg);
+  --raised: var(--card);
   color-scheme: light;
 }
 
@@ -31,6 +34,27 @@
     --on-accent: #1c1c1f;
     --error: #ff8a80;
     color-scheme: dark;
+  }
+}
+
+/* Settings over Windows' acrylic (lib.rs open_window): the page is clear, and cards and fields let
+   a little of it through, as in Windows 11's own Settings. Text keeps its contrast: Windows tints
+   acrylic towards the theme, and shows a plain colour when the window is inactive. */
+html.backdrop {
+  --bg: transparent;
+  --card: rgba(255, 255, 255, 0.7);
+  --line: rgba(0, 0, 0, 0.08);
+  --field: rgba(255, 255, 255, 0.8);
+  --well: rgba(0, 0, 0, 0.05);
+  --raised: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  html.backdrop {
+    --card: rgba(255, 255, 255, 0.05);
+    --line: rgba(255, 255, 255, 0.08);
+    --field: rgba(255, 255, 255, 0.06);
+    --well: rgba(0, 0, 0, 0.22);
+    --raised: rgba(255, 255, 255, 0.1);
   }
 }
 
@@ -407,7 +431,7 @@ select:focus-visible,
   display: flex;
   padding: 2px;
   border-radius: 6px;
-  background: var(--bg);
+  background: var(--well);
   border: 1px solid var(--line);
 }
 .seg label {
@@ -416,8 +440,11 @@ select:focus-visible,
   font-size: 13px;
   color: var(--dim);
 }
+.seg label:not(.on):hover {
+  color: var(--fg);
+}
 .seg label.on {
-  background: var(--card);
+  background: var(--raised);
   color: var(--fg);
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
@@ -803,6 +830,94 @@ input[type="url"] {
     animation: none;
   }
 }
+/* Taskbar: the options under one switch, dimmed and disabled together while the dock is off. */
+.deps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  transition: opacity 0.15s ease;
+}
+.deps:disabled {
+  opacity: 0.5;
+}
+
+/* Taskbar preview: the dock at its real size along the bottom of a picture and a white window,
+   coloured as tap.cpp draws it (Pill::shade, the tile, the handle). */
+.dock-preview {
+  position: relative;
+  height: 104px;
+  border-radius: 8px;
+  background: linear-gradient(110deg, #3a6186, #89253e 50%, #fff 50%, #ececec);
+  outline: 1px solid var(--line);
+  outline-offset: -1px;
+  overflow: hidden;
+}
+.dp-pill {
+  position: absolute;
+  bottom: calc((48px - var(--ph)) / 2); /* centred in a 48 px taskbar */
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  height: var(--ph);
+  padding: 0 9px;
+  border-radius: calc(var(--ph) * 0.275);
+  background: var(--glass);
+  box-shadow: inset 0 0 0 1px var(--rim);
+}
+.dp-pill.blur {
+  /* prepon-ignore glassmorphism: it shows the dock's real blur, in a desktop window */
+  backdrop-filter: blur(13px);
+}
+.dp-tray {
+  left: auto;
+  right: 8px;
+  transform: none;
+  padding: 0 12px;
+  color: #fff;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.dp-btn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: var(--btn);
+  height: 100%;
+}
+.dp-icon {
+  position: relative; /* above the tile */
+  width: var(--icon);
+  height: var(--icon);
+  border-radius: 24%;
+}
+.dp-tile {
+  position: absolute;
+  width: var(--tile);
+  height: var(--tile);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.22);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.31);
+}
+.dp-dot {
+  position: absolute;
+  bottom: 2px;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.7);
+}
+.dp-handle {
+  width: 12px;
+  height: 20px;
+  background: linear-gradient(rgba(255, 255, 255, 0.43), rgba(255, 255, 255, 0.43)) center / 1.5px 20px no-repeat;
+}
+
 /* Accent: one round swatch each. */
 .swatches {
   display: flex;

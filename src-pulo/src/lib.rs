@@ -747,6 +747,17 @@ fn set_taskbar(app: AppHandle, on: Option<bool>, magnify: Option<u32>, blur: Opt
     save_settings(&app, &s)
 }
 
+/// The dock's icon size, % (skin.rs): also set by dragging the dock's handle.
+#[tauri::command]
+fn dock_size() -> u32 {
+    skin::size()
+}
+
+#[tauri::command]
+fn set_dock_size(size: u32) {
+    skin::set_size(size)
+}
+
 /// Save the feature switches and/or the island preferences.
 #[tauri::command]
 fn set_prefs(app: AppHandle, off: Option<Vec<String>>, ui: Option<serde_json::Value>) -> Result<(), String> {
@@ -826,13 +837,18 @@ fn open_window(app: &AppHandle, label: &'static str, title: &'static str, (w, h)
     // Built off the event-loop thread: creating a webview inside a menu callback can deadlock.
     let app = app.clone();
     thread::spawn(move || {
-        if let Ok(win) = WebviewWindowBuilder::new(&app, label, WebviewUrl::App(format!("index.html#{label}").into()))
+        let mut b = WebviewWindowBuilder::new(&app, label, WebviewUrl::App(format!("index.html#{label}").into()))
             .title(title)
             .inner_size(w, h)
             .resizable(resizable)
-            .center()
-            .build()
-        {
+            .center();
+        if label == "settings" {
+            // Windows' acrylic behind the page, which leaves its background clear (settings.css,
+            // html.backdrop). Windows shows a plain colour instead when the window is inactive
+            // or transparency effects are off.
+            b = b.transparent(true).effects(tauri::window::EffectsBuilder::new().effect(tauri::window::Effect::Acrylic).build());
+        }
+        if let Ok(win) = b.build() {
             to_front(&win);
         }
     });
@@ -1172,7 +1188,9 @@ pub fn run() {
             autostart_enabled,
             set_autostart,
             set_window,
-            set_taskbar
+            set_taskbar,
+            dock_size,
+            set_dock_size
         ])
         .setup(|app| {
             let _ = sys::APP.set(app.handle().clone());

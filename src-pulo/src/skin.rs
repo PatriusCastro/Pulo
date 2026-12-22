@@ -21,7 +21,7 @@ use windows::{
         Foundation::*,
         System::{
             LibraryLoader::{GetProcAddress, LoadLibraryW},
-            Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD},
+            Registry::{RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD},
             SystemInformation::GetTickCount64,
         },
         UI::WindowsAndMessaging::*,
@@ -110,6 +110,22 @@ fn write(on: bool, magnify: u32, blur: bool, glide: bool, dark: bool, tint: u32)
             let _ = RegSetKeyValueW(HKEY_CURRENT_USER, w!("Software\\Pulo\\Taskbar"), name, REG_DWORD.0, Some(&v as *const u32 as _), 4);
         }
     }
+}
+
+/// Icon size, % of Windows' own (75-133). The DLL saves it itself when the dock's handle is dragged,
+/// so it lives in the registry rather than in settings.json.
+pub fn size() -> u32 {
+    let (mut v, mut n) = (100u32, 4u32);
+    let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Pulo\\Taskbar"), w!("Size"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as _), Some(&mut n)) }.is_ok();
+    if ok { v.clamp(75, 133) } else { 100 }
+}
+
+pub fn set_size(size: u32) {
+    let v = size.clamp(75, 133);
+    unsafe {
+        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, w!("Software\\Pulo\\Taskbar"), w!("Size"), REG_DWORD.0, Some(&v as *const u32 as _), 4);
+    }
+    tell();
 }
 
 /// Explorer keeps a loaded DLL locked, and the installer must still replace the bundled one, so

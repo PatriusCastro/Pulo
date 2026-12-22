@@ -1,0 +1,164 @@
+//! Restyle the real Windows 11 taskbar from inside Explorer, as WinGlass does: pulo_tap.dll (tap/)
+//! is loaded into explorer.exe with a message hook on the taskbar's thread, and from there into
+//! XAML's visual tree. Settings go through HKCU\Software\Pulo\Taskbar; the DLL's message-only
+//! window ("PuloTapWnd") is told to read them again.
+//!
+//! A loaded copy is never swapped for a newer one: XAML allows one visual-tree watcher per process,
+//! and handing over while the old one lets go crashed Explorer once. A new DLL takes over when
+//! Explorer next starts.
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        Mutex,
+    },
+};
+use tauri::{path::BaseDirectory, AppHandle, Manager};
+use windows::{
+    core::{s, w, HSTRING, PCWSTR},
+    Win32::{
+        Foundation::*,
+        System::{
+            LibraryLoader::{GetProcAddress, LoadLibraryW},
+            Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD},
+            SystemInformation::GetTickCount64,
+        },
+        UI::WindowsAndMessaging::*,
+    },
+};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Style {
+    pub on: bool,
+    pub magnify: u32, // % the icon under the mouse grows, 0-60
+    pub blur: bool,   // the desktop behind, blurred; hides the taskbar from screen capture
+    pub glide: bool,  // hover: a tile glides between icons; false: icons magnify
+    pub dark: bool,   // glass: dark, as a terminal's acrylic; false: frosted white
+    pub tint: u32,    // % the glass's colour covers what is behind, 30-95
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self { on: false, magnify: 35, blur: true, glide: true, dark: true, tint: 75 }
+    }
+}
+
+const WM_TAP_APPLY: u32 = WM_APP + 1;
+
+static ON: AtomicBool = AtomicBool::new(false);
+static DLL: Mutex<Option<PathBuf>> = Mutex::new(None);
+static NEXT_TRY: AtomicU64 = AtomicU64::new(0);
+
+/// After saving settings and at start.
+pub fn apply(app: &AppHandle, s: &Style) {
+    ON.store(s.on, Relaxed);
+    write(s.on, s.magnify.min(60), s.blur, s.glide, s.dark, s.tint.clamp(30, 95));
+    {
+        let mut dll = DLL.lock().unwrap();
+        if dll.is_none() {
+            *dll = staged(app);
+        }
+    }
+    if !tell() && s.on {
+        NEXT_TRY.store(0, Relaxed);
+        tick();
+    }
+}
+
+/// On quit and on a panic: give the taskbar its own look back. The DLL stays loaded, idle.
+pub fn off() {
+    ON.store(false, Relaxed);
+    write(false, 0, false, false, true, 75);
+    tell();
+}
+
+/// Every second from the tick thread: load the DLL again after Explorer restarts.
+pub fn tick() {
+    if !ON.load(Relaxed) || window().is_some() {
+        return;
+    }
+    let now = unsafe { GetTickCount64() };
+    if now < NEXT_TRY.load(Relaxed) {
+        return;
+    }
+    NEXT_TRY.store(now + 10_000, Relaxed); // Explorer may still be starting: try again in 10 s
+    let Some(dll) = DLL.lock().unwrap().clone() else { return };
+    std::thread::spawn(move || {
+        if let Err(e) = inject(&dll) {
+            eprintln!("taskbar style: {e}");
+        }
+    });
+}
+
+fn window() -> Option<HWND> {
+    unsafe { FindWindowExW(Some(HWND_MESSAGE), None, w!("PuloTapWnd"), PCWSTR::null()) }.ok()
+}
+
+/// Ask the loaded DLL to read the settings again. False when there is none.
+fn tell() -> bool {
+    let Some(h) = window() else { return false };
+    unsafe { PostMessageW(Some(h), WM_TAP_APPLY, WPARAM(0), LPARAM(0)) }.is_ok()
+}
+
+fn write(on: bool, magnify: u32, blur: bool, glide: bool, dark: bool, tint: u32) {
+    // Owner: the DLL drops the style when this process ends, however it ends.
+    let owner = std::process::id();
+    for (name, v) in [(w!("On"), on as u32), (w!("Magnify"), magnify), (w!("Blur"), blur as u32), (w!("Glide"), glide as u32), (w!("Dark"), dark as u32), (w!("Tint"), tint), (w!("Owner"), owner)] {
+        unsafe {
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, w!("Software\\Pulo\\Taskbar"), name, REG_DWORD.0, Some(&v as *const u32 as _), 4);
+        }
+    }
+}
+
+/// Explorer keeps a loaded DLL locked, and the installer must still replace the bundled one, so
+/// Explorer gets a copy named by its content. Older copies go once nothing holds them.
+fn staged(app: &AppHandle) -> Option<PathBuf> {
+    let src = app.path().resolve("pulo_tap.dll", BaseDirectory::Resource).ok()?;
+    let bytes = std::fs::read(src).ok()?;
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3));
+    let dir = app.path().app_local_data_dir().ok()?.join("tap");
+    let dst = dir.join(format!("pulo_tap-{hash:016x}.dll"));
+    if !dst.exists() {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(&dst, &bytes).ok()?;
+    }
+    for old in std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).filter(|p| *p != dst) {
+        let _ = std::fs::remove_file(old); // fails while Explorer has it loaded: fine
+    }
+    Some(dst)
+}
+
+/// Load the DLL into Explorer. Once there it pins itself, so the hook is removed straight after.
+pub fn inject(dll: &Path) -> windows::core::Result<()> {
+    unsafe {
+        let tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())?;
+        let tid = GetWindowThreadProcessId(tray, None);
+        let module = LoadLibraryW(&HSTRING::from(dll.as_os_str()))?;
+        let Some(proc) = GetProcAddress(module, s!("PuloHook")) else { return Err(windows::core::Error::from_win32()) };
+        type Hook = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
+        let hook = SetWindowsHookExW(WH_GETMESSAGE, Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, Hook>(proc)), Some(module.into()), tid)?;
+        PostMessageW(Some(tray), RegisterWindowMessageW(w!("PuloTap")), WPARAM(0), LPARAM(0))?;
+        std::thread::sleep(std::time::Duration::from_millis(500)); // let Explorer pick the message up
+        UnhookWindowsHookEx(hook)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Live: loads a copy of tap/out/pulo_tap.dll into Explorer; it logs next to the copy in %TEMP%.
+    /// Only when no copy is loaded yet (see the module comment).
+    #[test]
+    #[ignore]
+    fn inject_tap() {
+        assert!(super::window().is_none(), "a copy is already loaded: restart Explorer first");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tap/out/pulo_tap.dll");
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let dll = std::env::temp_dir().join(format!("pulo_tap_{secs}.dll"));
+        std::fs::copy(src, &dll).unwrap();
+        println!("{}", dll.display());
+        super::inject(&dll).unwrap();
+    }
+}

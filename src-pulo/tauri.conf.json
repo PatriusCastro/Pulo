@@ -53,6 +53,9 @@
         "sidebarImage": "installer/sidebar.bmp",
         "installerHooks": "installer/hooks.nsh"
       }
+    },
+    "resources": {
+      "tap/out/pulo_tap.dll": "pulo_tap.dll"
     }
   },
   "plugins": {

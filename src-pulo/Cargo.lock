@@ -2640,6 +2640,7 @@ dependencies = [
 name = "pulo"
 version = "0.1.9"
 dependencies = [
+ "cc",
  "chrono",
  "serde",
  "serde_json",

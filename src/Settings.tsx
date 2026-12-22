@@ -3,7 +3,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { parseIcs } from "./ics";
-import { ACCENTS, accentOf, COST, EMPTY_SETTINGS, FEATURES, GROUPS, MATERIALS, MAX_SHORTCUTS, LOOKS, MOVES, PRESETS, prefsOf, SHORTCUTS, STYLES, surfaceVars, TAB_LABEL, type Prefs, type Settings as Saved } from "./prefs";
+import { ACCENTS, accentOf, COST, EMPTY_SETTINGS, FEATURES, GROUPS, MATERIALS, MAX_SHORTCUTS, LOOKS, MOVES, PRESETS, prefsOf, TASKBAR_DEFAULTS, SHORTCUTS, STYLES, surfaceVars, TAB_LABEL, type Prefs, type Settings as Saved } from "./prefs";
 import { ICONS, Icon } from "./icons";
 import { Pet } from "./extras";
 import "./settings.css";
@@ -12,6 +12,7 @@ import "./settings.css";
 const PAGES = [
   ["look", "Appearance", ICONS.palette, "look style pill notch bubble space gap top open hover click animation motion move screen monitor slide fade pop material glass frosted translucent see-through transparency opacity frost blur haze black rest time clock dot pet accent color colour white green preview"],
   ["behavior", "Behavior", ICONS.gear, "start windows startup login hide mouse near tuck idle away fullscreen full-screen video youtube browser chrome edge firefox maximized apps click through ctrl screenshots recording sharing"],
+  ["taskbar", "Taskbar", ICONS.shelf, "taskbar dock mac macos glass dark light acrylic tint contrast opacity frost blur hover glide tile magnify magnification grow icons pills tray clock winglass"],
   ["features", "Features", ICONS.apps, [...FEATURES, ...PRESETS].map((f) => `${f[1]} ${f[2]}`).join(" ") + ` ${Object.values(GROUPS).join(" ")} lyrics lrclib sets presets all`],
   ["tabs", "Tab order", ICONS.tabs, "tabs order now recent focus agents to do todo tools"],
   ["shortcuts", "Shortcuts", ICONS.calculator, "shortcuts buttons beside left right " + Object.values(SHORTCUTS).join(" ")],
@@ -196,6 +197,12 @@ export default function Settings() {
     invoke("set_window", args);
   };
 
+  const bar = { ...TASKBAR_DEFAULTS, ...saved.taskbar };
+  const setTaskbar = (patch: Partial<typeof bar>) => {
+    setSaved((s) => ({ ...s, taskbar: { ...bar, ...patch } }));
+    invoke("set_taskbar", patch);
+  };
+
   const [page, setPage] = useState<Page>(load);
   const [query, setQuery] = useState("");
   const [version, setVersion] = useState("");
@@ -340,6 +347,73 @@ export default function Settings() {
               ))}
             </div>
           </Row>
+        </div>
+      </>
+    ),
+    taskbar: (
+      <>
+        <div className="card">
+          <Switch
+            label="Glass dock taskbar"
+            help="Your taskbar as a glass shelf, with the tray and clock in their own pill. Pulo puts the normal taskbar back when it quits"
+            checked={bar.on}
+            onChange={(on) => setTaskbar({ on })}
+          />
+        </div>
+        <div className="card">
+          <Row label="Glass" help={bar.dark ? "Dark, like a terminal's blurred background" : "Frosted white, like the macOS dock"}>
+            <div className="seg" role="radiogroup" aria-label="Glass">
+              {([true, false] as const).map((d) => (
+                <label key={String(d)} className={bar.dark === d ? "on" : ""}>
+                  <input type="radio" name="glass" className="sr" disabled={!bar.on} checked={bar.dark === d} onChange={() => setTaskbar({ dark: d })} />
+                  {d ? "Dark" : "Light"}
+                </label>
+              ))}
+            </div>
+          </Row>
+          <Row label="Tint" help={`${bar.tint}%: more hides what's behind, for clearer icons and clock`}>
+            <input
+              type="range"
+              min={30}
+              max={95}
+              step={5}
+              aria-label="Tint"
+              disabled={!bar.on}
+              value={bar.tint}
+              onChange={(e) => setTaskbar({ tint: Number(e.target.value) })}
+            />
+          </Row>
+          <Row label="On hover" help={bar.glide ? "A glass tile glides to the icon under the mouse" : "Icons grow under the mouse, as on a Mac"}>
+            <div className="seg" role="radiogroup" aria-label="On hover">
+              {([true, false] as const).map((g) => (
+                <label key={String(g)} className={bar.glide === g ? "on" : ""}>
+                  <input type="radio" name="hover" className="sr" disabled={!bar.on} checked={bar.glide === g} onChange={() => setTaskbar({ glide: g })} />
+                  {g ? "Glide" : "Magnify"}
+                </label>
+              ))}
+            </div>
+          </Row>
+          {!bar.glide && (
+          <Row label="Magnification" help={bar.magnify ? `Icons grow up to ${bar.magnify}% under the mouse` : "Off"}>
+            <input
+              type="range"
+              min={0}
+              max={60}
+              step={5}
+              aria-label="Magnification"
+              disabled={!bar.on}
+              value={bar.magnify}
+              onChange={(e) => setTaskbar({ magnify: Number(e.target.value) })}
+            />
+          </Row>
+          )}
+          <Switch
+            label="Blur what's behind"
+            help="Real frosted glass. Screenshots and screen sharing then leave the taskbar out, as with WinGlass"
+            checked={bar.blur}
+            disabled={!bar.on}
+            onChange={(blur) => setTaskbar({ blur })}
+          />
         </div>
       </>
     ),

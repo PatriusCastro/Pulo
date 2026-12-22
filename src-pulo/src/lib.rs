@@ -1,5 +1,6 @@
 mod agents;
 mod clip;
+mod skin;
 mod shots;
 mod devices;
 mod eq;
@@ -544,6 +545,8 @@ struct Settings {
     hide_maximized: bool, // hidden while the window in front is maximized on its screen
     #[serde(default)]
     hide_apps: Vec<HiddenApp>, // hidden while one of these is in front
+    #[serde(default)]
+    taskbar: skin::Style, // the Windows taskbar restyled as a glass dock (skin.rs)
 }
 
 // ---------- click-through and screenshots ----------
@@ -687,6 +690,7 @@ fn save_settings(app: &AppHandle, s: &Settings) -> Result<(), String> {
     *OFF.lock().unwrap() = s.off.clone();
     start_watchers();
     apply_window_settings(app, s);
+    skin::apply(app, &s.taskbar);
     use tauri::Emitter;
     let _ = app.emit("settings", s.clone());
     Ok(())
@@ -727,6 +731,19 @@ fn set_window(
     s.top_gap = top_gap.or(s.top_gap);
     s.click_through = click_through.unwrap_or(s.click_through);
     s.show_in_screenshots = show_in_screenshots.unwrap_or(s.show_in_screenshots);
+    save_settings(&app, &s)
+}
+
+/// Save the taskbar style (skin.rs).
+#[tauri::command]
+fn set_taskbar(app: AppHandle, on: Option<bool>, magnify: Option<u32>, blur: Option<bool>, glide: Option<bool>, dark: Option<bool>, tint: Option<u32>) -> Result<(), String> {
+    let mut s = load_settings(&app);
+    s.taskbar.on = on.unwrap_or(s.taskbar.on);
+    s.taskbar.magnify = magnify.unwrap_or(s.taskbar.magnify).min(60);
+    s.taskbar.blur = blur.unwrap_or(s.taskbar.blur);
+    s.taskbar.glide = glide.unwrap_or(s.taskbar.glide);
+    s.taskbar.dark = dark.unwrap_or(s.taskbar.dark);
+    s.taskbar.tint = tint.unwrap_or(s.taskbar.tint).clamp(30, 95);
     save_settings(&app, &s)
 }
 
@@ -1084,6 +1101,7 @@ pub fn run() {
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir.join("panic.log")) {
             let _ = f.write_all(line.as_bytes());
         }
+        skin::off(); // release builds abort next: give the taskbar its own look back
     }));
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1153,7 +1171,8 @@ pub fn run() {
             picker::colors,
             autostart_enabled,
             set_autostart,
-            set_window
+            set_window,
+            set_taskbar
         ])
         .setup(|app| {
             let _ = sys::APP.set(app.handle().clone());
@@ -1211,6 +1230,7 @@ pub fn run() {
             sys::request_notification_access(); // UI thread: required for the consent prompt
             *OFF.lock().unwrap() = load_settings(app.handle()).off;
             start_watchers();
+            skin::apply(app.handle(), &load_settings(app.handle()).taskbar);
 
             // Calendar refresh every 10 minutes.
             let handle = app.handle().clone();
@@ -1300,6 +1320,7 @@ pub fn run() {
                         tools::hold_awake(want);
                     }
                     hw::tick_power_timer();
+                    skin::tick();
                     if sys::user_away() != away {
                         away = !away;
                         use tauri::Emitter;
@@ -1310,8 +1331,13 @@ pub fn run() {
             });
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Pulo");
+        .build(tauri::generate_context!())
+        .expect("error while running Pulo")
+        .run(|_, e| {
+            if let tauri::RunEvent::Exit = e {
+                skin::off(); // the taskbar gets its own look back when Pulo quits
+            }
+        });
 }
 
 #[cfg(test)]

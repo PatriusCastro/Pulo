@@ -758,6 +758,46 @@ fn set_dock_size(size: u32) {
     skin::set_size(size)
 }
 
+/// Windows' own taskbar settings (skin.rs), so the Taskbar page can show them beside the dock's.
+#[tauri::command]
+fn windows_taskbar() -> std::collections::HashMap<String, u32> {
+    skin::windows_bar()
+}
+
+/// The picture file of the wallpaper on the screen holding (x, y), physical px. Settings blurs it
+/// into its own background, as Windows' Mica does, so it looks right when Windows' blur is off.
+#[tauri::command]
+async fn wallpaper(x: i32, y: i32) -> Result<tauri::ipc::Response, String> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED};
+    use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
+    let path = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
+        let mut found = None;
+        for i in 0..dw.GetMonitorDevicePathCount().map_err(|e| e.to_string())? {
+            let Ok(id) = dw.GetMonitorDevicePathAt(i) else { continue };
+            let here = dw.GetMonitorRECT(PCWSTR(id.0)).is_ok_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+            if here {
+                if let Ok(p) = dw.GetWallpaper(PCWSTR(id.0)) {
+                    found = p.to_string().ok();
+                    CoTaskMemFree(Some(p.0 as _));
+                }
+            }
+            CoTaskMemFree(Some(id.0 as _));
+            if here {
+                break;
+            }
+        }
+        found.filter(|p| !p.is_empty()).ok_or("no picture wallpaper on that screen")?
+    };
+    std::fs::read(path).map(tauri::ipc::Response::new).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_windows_taskbar(name: String, value: u32) -> Result<(), String> { // async: its broadcast can take a second, off the UI thread
+    skin::set_windows_bar(&name, value)
+}
+
 /// Save the feature switches and/or the island preferences.
 #[tauri::command]
 fn set_prefs(app: AppHandle, off: Option<Vec<String>>, ui: Option<serde_json::Value>) -> Result<(), String> {
@@ -844,8 +884,8 @@ fn open_window(app: &AppHandle, label: &'static str, title: &'static str, (w, h)
             .center();
         if label == "settings" {
             // Windows' acrylic behind the page, which leaves its background clear (settings.css,
-            // html.backdrop). Windows shows a plain colour instead when the window is inactive
-            // or transparency effects are off.
+            // html.backdrop). The page covers it with its own blurred wallpaper when it can, as
+            // Windows can turn acrylic off for every app; the acrylic shows for solid-colour desktops.
             b = b.transparent(true).effects(tauri::window::EffectsBuilder::new().effect(tauri::window::Effect::Acrylic).build());
         }
         if let Ok(win) = b.build() {
@@ -1190,7 +1230,10 @@ pub fn run() {
             set_window,
             set_taskbar,
             dock_size,
-            set_dock_size
+            set_dock_size,
+            windows_taskbar,
+            set_windows_taskbar,
+            wallpaper
         ])
         .setup(|app| {
             let _ = sys::APP.set(app.handle().clone());

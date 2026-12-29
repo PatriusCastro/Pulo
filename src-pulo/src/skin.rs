@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
         Mutex,
     },
 };
@@ -24,7 +24,10 @@ use windows::{
             Registry::{RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD},
             SystemInformation::GetTickCount64,
         },
-        UI::WindowsAndMessaging::*,
+        UI::{
+            Shell::{SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA},
+            WindowsAndMessaging::*,
+        },
     },
 };
 
@@ -36,7 +39,7 @@ pub struct Style {
     pub blur: bool,   // the desktop behind, blurred; hides the taskbar from screen capture
     pub glide: bool,  // hover: a tile glides between icons; false: icons magnify
     pub dark: bool,   // glass: dark, as a terminal's acrylic; false: frosted white
-    pub tint: u32,    // % the glass's colour covers what is behind, 30-95
+    pub tint: u32,    // % the glass's colour covers what is behind, 30-95 (light: from 55)
 }
 
 impl Default for Style {
@@ -54,7 +57,7 @@ static NEXT_TRY: AtomicU64 = AtomicU64::new(0);
 /// After saving settings and at start.
 pub fn apply(app: &AppHandle, s: &Style) {
     ON.store(s.on, Relaxed);
-    write(s.on, s.magnify.min(60), s.blur, s.glide, s.dark, s.tint.clamp(30, 95));
+    write(s.on, s.magnify.min(60), s.blur, s.glide, s.dark, s.tint.clamp(if s.dark { 30 } else { 55 }, 95)); // light glass has dark text, which a thinner tint over a dark desktop would hide
     {
         let mut dll = DLL.lock().unwrap();
         if dll.is_none() {
@@ -112,20 +115,90 @@ fn write(on: bool, magnify: u32, blur: bool, glide: bool, dark: bool, tint: u32)
     }
 }
 
-/// Icon size, % of Windows' own (75-133). The DLL saves it itself when the dock's handle is dragged,
+/// Icon size, % of Windows' own (75-125). The DLL saves it itself when the dock's handle is dragged,
 /// so it lives in the registry rather than in settings.json.
 pub fn size() -> u32 {
     let (mut v, mut n) = (100u32, 4u32);
     let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Pulo\\Taskbar"), w!("Size"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as _), Some(&mut n)) }.is_ok();
-    if ok { v.clamp(75, 133) } else { 100 }
+    if ok { v.clamp(75, 125) } else { 100 }
 }
 
 pub fn set_size(size: u32) {
-    let v = size.clamp(75, 133);
+    let v = size.clamp(75, 125);
     unsafe {
         let _ = RegSetKeyValueW(HKEY_CURRENT_USER, w!("Software\\Pulo\\Taskbar"), w!("Size"), REG_DWORD.0, Some(&v as *const u32 as _), 4);
     }
     tell();
+}
+
+// ---- Windows' own taskbar settings, shown on Pulo's Taskbar page ------------------------------
+
+const ADVANCED: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+const SEARCH: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Search");
+
+/// The settings Pulo may change: (name, key, default when unset, highest value). The webview can
+/// only name one of these. AutoHide is not a value: it goes through the appbar API.
+const WINDOWS_BAR: [(&str, PCWSTR, u32, u32); 9] = [
+    ("TaskbarLocation", ADVANCED, 3, 3),    // screen edge: 0 left, 1 top, 2 right, 3 bottom (the dock style needs bottom)
+    ("TaskbarAl", ADVANCED, 1, 1),          // 0 left, 1 centre
+    ("TaskbarGlomLevel", ADVANCED, 0, 2),   // combine buttons: 0 always, 1 when full, 2 never
+    ("MMTaskbarEnabled", ADVANCED, 1, 1),   // a taskbar on every screen
+    ("TaskbarBadges", ADVANCED, 1, 1),
+    ("TaskbarFlashing", ADVANCED, 1, 1),
+    ("ShowTaskViewButton", ADVANCED, 1, 1),
+    ("TaskbarSd", ADVANCED, 1, 1),          // the far corner shows the desktop
+    ("SearchboxTaskbarMode", SEARCH, 1, 3), // 0 hidden, 1 icon, 2 box, 3 icon and label
+];
+
+fn appbar(msg: u32, state: u32) -> u32 {
+    let mut d = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, lParam: LPARAM(state as isize), ..Default::default() };
+    unsafe { SHAppBarMessage(msg, &mut d) as u32 }
+}
+
+pub fn windows_bar() -> std::collections::HashMap<String, u32> {
+    let mut all: std::collections::HashMap<String, u32> = WINDOWS_BAR
+        .iter()
+        .map(|&(name, key, def, max)| {
+            let (mut v, mut n) = (def, 4u32);
+            let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, &HSTRING::from(name), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as _), Some(&mut n)) }.is_ok();
+            (name.to_string(), if ok { v.min(max) } else { def })
+        })
+        .collect();
+    all.insert("AutoHide".into(), (appbar(ABM_GETSTATE, 0) & ABS_AUTOHIDE != 0) as u32);
+    all
+}
+
+/// Counts setting changes, so a pending auto-hide fix-up gives way to a newer choice.
+static CHANGES: AtomicU32 = AtomicU32::new(0);
+
+/// Change one of WINDOWS_BAR (or AutoHide) and tell Explorer, which applies it at once.
+pub fn set_windows_bar(name: &str, value: u32) -> Result<(), String> {
+    let change = CHANGES.fetch_add(1, Relaxed) + 1;
+    if name == "AutoHide" {
+        appbar(ABM_SETSTATE, if value != 0 { ABS_AUTOHIDE } else { ABS_ALWAYSONTOP });
+        return Ok(());
+    }
+    let &(_, key, _, max) = WINDOWS_BAR.iter().find(|e| e.0 == name).ok_or_else(|| format!("not a taskbar setting: {name}"))?;
+    let v = value.min(max);
+    unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, key, &HSTRING::from(name), REG_DWORD.0, Some(&v as *const u32 as _), 4).ok().map_err(|e| e.to_string())?;
+        let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(w!("TraySettings").as_ptr() as isize), SMTO_ABORTIFHUNG, 1000, None);
+    }
+    tell(); // the dock lays itself out for the new edge
+    if name == "TaskbarLocation" && appbar(ABM_GETSTATE, 0) & ABS_AUTOHIDE != 0 {
+        // Explorer moves the bars but leaves the main one's auto-hide registered at the old edge: it
+        // then never hides, and maximized apps cover it. Turning auto-hide off and on registers it again.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500)); // once the bars have moved
+            if CHANGES.load(Relaxed) != change {
+                return;
+            }
+            appbar(ABM_SETSTATE, ABS_ALWAYSONTOP);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            appbar(ABM_SETSTATE, ABS_AUTOHIDE);
+        });
+    }
+    Ok(())
 }
 
 /// Explorer keeps a loaded DLL locked, and the installer must still replace the bundled one, so

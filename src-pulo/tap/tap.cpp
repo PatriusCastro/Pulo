@@ -13,13 +13,14 @@
 #include <windows.h>
 #undef GetCurrentTime // clashes with a XAML method name
 #include <dwmapi.h>
+#include <d2d1_1.h>
+#include <d2d1_1helper.h>
 #include <d2d1effects.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <unknwn.h>
 #include <ocidl.h>
 #include <xamlom.h>
-#include <windows.graphics.effects.interop.h>
 #include <windows.ui.composition.interop.h>
 #include <windows.ui.xaml.hosting.desktopwindowxamlsource.h>
 #include <winrt/base.h>
@@ -27,7 +28,6 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.Numerics.h>
 #include <winrt/Windows.Graphics.DirectX.h>
-#include <winrt/Windows.Graphics.Effects.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Composition.h>
@@ -39,11 +39,11 @@
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <algorithm>
-#include <optional>
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <share.h>
@@ -75,6 +75,9 @@ static void log(const wchar_t* fmt, ...) {
         return _wfsopen(path, L"a, ccs=UTF-8", _SH_DENYNO);
     }();
     if (!f) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);  // lines up with what the user saw, and with outside measurements
+    fwprintf(f, L"%02u:%02u:%02u.%03u ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
     va_list a;
     va_start(a, fmt);
     vfwprintf(f, fmt, a);
@@ -90,7 +93,9 @@ static std::atomic<bool> g_blur{true};  // the desktop behind, blurred (hides th
 static std::atomic<bool> g_glide{true};  // hover: a tile glides from icon to icon; off: icons magnify
 static std::atomic<bool> g_dark{true};   // glass: dark, as a terminal's acrylic; off: frosted white
 static std::atomic<int> g_tint{75};      // % the glass's colour covers what is behind
+constexpr int SIZE_MAX_PCT = 125;  // above it there is no room for the marks and INSET in a 48 DIP bar
 static std::atomic<int> g_size{100};     // % of Windows' icon size; set by dragging the handle, saved by us
+static std::atomic<int> g_edge{3};      // the screen edge the taskbar is on: 0 left, 1 top, 2 right, 3 bottom
 static std::atomic<int> g_hovering;      // taskbars with the mouse on them: the glass waits meanwhile
 
 static DWORD reg(const wchar_t* name, DWORD fallback) {
@@ -120,24 +125,41 @@ static bool owner_alive() {
 }
 
 static void read_settings() {
+    DWORD edge = 3, n = sizeof edge;  // Windows' taskbar position: 0 left, 1 top, 2 right, 3 bottom
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", L"TaskbarLocation", RRF_RT_REG_DWORD, nullptr, &edge, &n);
+    g_edge = edge > 3 ? 3 : (int)edge;
     g_on = reg(L"On", 0) != 0 && owner_alive();
     g_magnify = (int)min(reg(L"Magnify", 35), 60u);
     g_blur = reg(L"Blur", 1) != 0;
     g_glide = reg(L"Glide", 1) != 0;
     g_dark = reg(L"Dark", 1) != 0;
     g_tint = (int)std::clamp(reg(L"Tint", 75), 30ul, 95ul);
-    g_size = (int)std::clamp(reg(L"Size", 100), 75ul, 133ul);  // 133: 32 px icons still clear the dots
+    g_size = (int)std::clamp(reg(L"Size", 100), 75ul, (unsigned long)SIZE_MAX_PCT);
 }
 
 // ---- the look ---------------------------------------------------------------------------------
 
-constexpr float PAD_X = 9;     // pill reach past the outer buttons
-constexpr float RADIUS = 0.275f;  // of the height: about a quarter, as the macOS dock
+constexpr float INSET = 4;     // room above and below a tile, inside the glass, DIP
+constexpr float PAD_X = 9;     // between the outer tiles and the glass's ends: 14 to the icon, as in the tray
+constexpr float GAP = 10;      // between tiles
+constexpr float RADIUS = 2 / 7.f;  // of the height: 12 at 42, so a tile INSET inside it has corners of 8
 constexpr float REACH = 2.5f;  // buttons either side of the mouse that grow
-constexpr float TILT = 9;       // degrees glide leans the icon under the mouse, the way the mouse travels
-constexpr float TRAY_GAP = 8;  // between the tray pill and the screen's right edge, DIP
-constexpr float HANDLE_W = 12; // the resize handle at the app pill's right end, DIP
+constexpr float TILT = 7;       // degrees glide leans the icon under the mouse, the way the mouse travels
+constexpr float TRAY_GAP = 6;  // between a pill and the end of the screen, DIP
+constexpr float TRAY_PAD = 3.5f;  // tray pill's reach before the tray, which has its own padding: 14 to the first icon, as after the clock
+constexpr float TRAY_H = 42;   // the tray pill's thickness: the clock and tray icons do not follow the icon size, DIP
+constexpr float HANDLE_W = PAD_X;  // the resize handle: the empty right end of the app pill
+constexpr float HANDLE_NEAR = 32;  // it shows with the mouse this close to that end
 constexpr float ICON = 24;     // Windows' taskbar icon, DIP
+constexpr float DOT = 3.5f;      // an open app's mark, DIP; two of them for several windows
+constexpr float BAR = 12, BAR_H = 3;  // the mark of the app in front
+constexpr float MARK_INSET = 7;  // a mark's middle, in from the pill's outer edge, DIP
+constexpr float ICON_LIFT = 2;     // icons sit this far in from the pill's middle, to leave the mark room, DIP
+
+// The taskbar runs up and down the screen (on the left or right edge), not across.
+static bool sideways() {
+    return g_edge == 0 || g_edge == 2;
+}
 
 // Windows' "Animation effects" setting: off means things move without springs.
 static bool motion() {
@@ -151,18 +173,29 @@ static bool motion() {
 struct Pill {
     wuc::ContainerVisual root{nullptr};
     wuc::SpriteVisual glass{nullptr}, tint{nullptr}, sheen{nullptr};
-    wuc::CompositionRoundedRectangleGeometry clip{nullptr}, rim{nullptr};
+    wuc::CompositionRoundedRectangleGeometry clip{nullptr}, rim{nullptr}, inner{nullptr};
     wuc::ShapeVisual rimVisual{nullptr};
     wuc::CompositionPropertySet box{nullptr};
-    wuc::CompositionColorBrush tintBrush{nullptr}, rimBrush{nullptr};
+    wuc::CompositionColorBrush tintBrush{nullptr};
+    wuc::CompositionLinearGradientBrush sheenBrush{nullptr}, rimBrush{nullptr};
+    wuc::CompositionColorGradientStop rimTop{nullptr}, rimMid{nullptr}, rimBottom{nullptr}, sheenTop{nullptr};
+    wuc::CompositionClip short_of_rim{nullptr};
     wf::Rect at{};
+    ULONGLONG moved = 0;  // when place() last changed it
 
-    // Dark: near-black at 60%, as a terminal's acrylic. Light: frosted white, as the macOS dock.
-    // tint: % the colour covers what is behind; more is more contrast for the icons and the clock.
-    void shade(bool dark, int tint) {
-        auto a = (uint8_t)(tint * 255 / 100);
-        tintBrush.Color(dark ? winrt::Windows::UI::Color{a, 12, 12, 14} : winrt::Windows::UI::Color{a, 236, 236, 240});
-        rimBrush.Color(dark ? winrt::Windows::UI::Color{72, 255, 255, 255} : winrt::Windows::UI::Color{170, 255, 255, 255});
+    // Dark: smoky grey, so what is behind still shows. Light: frosted white, as the macOS dock.
+    // cover: % the colour covers what is behind; more is more contrast for the icons and the clock.
+    void shade(bool dark, int cover) {
+        auto a = (uint8_t)(cover * 255 / 100);
+        tintBrush.Color(dark ? winrt::Windows::UI::Color{a, 30, 30, 34} : winrt::Windows::UI::Color{a, 236, 236, 240});
+        sheenTop.Color({14, 255, 255, 255});
+        // Light catches the top left corner and leaves by the bottom right, as on the edge of real glass.
+        rimTop.Color({(uint8_t)(dark ? 200 : 255), 255, 255, 255});
+        rimMid.Color({(uint8_t)(dark ? 34 : 110), 255, 255, 255});
+        rimBottom.Color({(uint8_t)(dark ? 140 : 210), 255, 255, 255});
+        // Dark tint stops short of the edge: what is behind colours the outline, which over the tint was only grey.
+        // Light tint goes all the way, or the desktop would draw a dark line inside a white edge.
+        tint.Clip(dark ? short_of_rim : nullptr);
     }
 
     explicit Pill(const wuc::Compositor& c) {
@@ -176,20 +209,30 @@ struct Pill {
         tintBrush = c.CreateColorBrush();  // coloured by shade()
         tint.Brush(tintBrush);
         sheen = c.CreateSpriteVisual();
-        auto g = c.CreateLinearGradientBrush();
-        g.StartPoint({0, 0});
-        g.EndPoint({0, 1});
-        g.ColorStops().Append(c.CreateColorGradientStop(0, {14, 255, 255, 255}));
-        g.ColorStops().Append(c.CreateColorGradientStop(0.55f, {0, 255, 255, 255}));
-        sheen.Brush(g);
+        sheenBrush = c.CreateLinearGradientBrush();
+        sheenBrush.EndPoint({0, 1});
+        sheenTop = c.CreateColorGradientStop(0, {});  // coloured by shade()
+        sheenBrush.ColorStops().Append(sheenTop);
+        sheenBrush.ColorStops().Append(c.CreateColorGradientStop(0.55f, {0, 255, 255, 255}));
+        sheen.Brush(sheenBrush);
 
         rim = c.CreateRoundedRectangleGeometry();
         auto shape = c.CreateSpriteShape(rim);
-        rimBrush = c.CreateColorBrush();
+        rimBrush = c.CreateLinearGradientBrush();
+        rimTop = c.CreateColorGradientStop(0, {});  // coloured by shade()
+        rimMid = c.CreateColorGradientStop(0.5f, {});
+        rimBottom = c.CreateColorGradientStop(1, {});
+        rimBrush.ColorStops().Append(rimTop);
+        rimBrush.ColorStops().Append(rimMid);
+        rimBrush.ColorStops().Append(rimBottom);
         shape.StrokeBrush(rimBrush);
         shape.StrokeThickness(1);
         rimVisual = c.CreateShapeVisual();
         rimVisual.Shapes().Append(shape);
+
+        inner = c.CreateRoundedRectangleGeometry();
+        inner.Offset({1, 1});
+        short_of_rim = c.CreateGeometricClip(inner);
 
         for (auto v : {wuc::Visual(glass), wuc::Visual(tint), wuc::Visual(sheen), wuc::Visual(rimVisual)}) root.Children().InsertAtTop(v);
 
@@ -197,6 +240,7 @@ struct Pill {
         box.InsertVector3(L"Offset", {});
         box.InsertVector2(L"Size", {});
         box.InsertVector2(L"Origin", {});
+        box.InsertScalar(L"R", RADIUS);
         auto bind = [&](const wuc::CompositionObject& o, const wchar_t* prop, const wchar_t* expr) {
             auto e = c.CreateExpressionAnimation(expr);
             e.SetReferenceParameter(L"b", box);
@@ -206,6 +250,11 @@ struct Pill {
         for (auto v : {wuc::Visual(root), wuc::Visual(tint), wuc::Visual(sheen), wuc::Visual(rimVisual)}) bind(v, L"Size", L"b.Size");
         bind(clip, L"Size", L"b.Size");
         bind(rim, L"Size", L"b.Size - Vector2(1, 1)");
+        bind(inner, L"Size", L"b.Size - Vector2(2, 2)");
+        // corners follow the size as it springs
+        bind(clip, L"CornerRadius", L"Vector2(Min(b.Size.X, b.Size.Y) * b.R, Min(b.Size.X, b.Size.Y) * b.R)");  // of the thickness, so upright pills too
+        bind(rim, L"CornerRadius", L"Vector2(Min(b.Size.X, b.Size.Y) * b.R - 0.5, Min(b.Size.X, b.Size.Y) * b.R - 0.5)");
+        bind(inner, L"CornerRadius", L"Vector2(Min(b.Size.X, b.Size.Y) * b.R - 1, Min(b.Size.X, b.Size.Y) * b.R - 1)");
         bind(glass, L"Offset", L"Vector3(-b.Origin.X - b.Offset.X, -b.Origin.Y - b.Offset.Y, 0)");  // the desktop stays put
         rim.Offset({0.5f, 0.5f});
     }
@@ -218,29 +267,41 @@ struct Pill {
         glass.Size(strip);
     }
 
-    void place(wf::Rect r) {
+    // jump: go straight there, no spring.
+    void place(wf::Rect r, bool jump = false) {
         if (r.X == at.X && r.Y == at.Y && r.Width == at.Width && r.Height == at.Height) return;
-        bool spring = at.Width > 0 && r.Width > 0 && r.Height == at.Height && motion();  // apps come and go
+        // A lone change springs (an app comes or goes). Changes every frame mean Windows is animating
+        // its buttons, or the size handle drags: follow those directly, a spring restarted each frame trails.
+        ULONGLONG now = GetTickCount64();
+        bool spring = at.Width > 0 && r.Width > 0 && !jump && motion() && now - moved > 100;
+        moved = now;
         at = r;
         root.IsVisible(r.Width > 0 && r.Height > 0);
-        float rad = r.Height * RADIUS;
-        clip.CornerRadius({rad, rad});
-        rim.CornerRadius({rad - 0.5f, rad - 0.5f});
+        // The sheen falls over the pill's thickness: on an upright pill, only its top end.
+        float lit = r.Height > 0 ? min(1.f, min(r.Width, r.Height) / r.Height) : 1.f;
+        sheenBrush.EndPoint({0, lit});
+        // From corner to corner, with the other two halfway: a plain {1, 1} ran along a long pill and lit its whole ends.
+        if (float w = r.Width * r.Width, h = r.Height * r.Height; w + h > 0) rimBrush.EndPoint({2 * h / (w + h), 2 * w / (w + h)});
         wfn::float3 o{r.X, r.Y, 0};
         wfn::float2 s{r.Width, r.Height};
         if (spring) {
             auto c = box.Compositor();
             auto so = c.CreateSpringVector3Animation();
             auto ss = c.CreateSpringVector2Animation();
-            so.DampingRatio(0.85f), ss.DampingRatio(0.85f);
-            so.Period(std::chrono::milliseconds(55)), ss.Period(std::chrono::milliseconds(55));
+            so.DampingRatio(1), ss.DampingRatio(1);  // no overshoot: the icons beside it don't bounce
+            so.Period(std::chrono::milliseconds(70)), ss.Period(std::chrono::milliseconds(70));
             so.FinalValue(o), ss.FinalValue(s);
             box.StartAnimation(L"Offset", so);
             box.StartAnimation(L"Size", ss);
         } else {
-            box.StopAnimation(L"Offset"), box.StopAnimation(L"Size");
-            box.InsertVector3(L"Offset", o);
-            box.InsertVector2(L"Size", s);
+            // An animation too, of no length: a plain value set just after a spring started was lost, and the pill stayed where the spring went.
+            auto c = box.Compositor();
+            auto so = c.CreateVector3KeyFrameAnimation();
+            auto ss = c.CreateVector2KeyFrameAnimation();
+            so.InsertKeyFrame(1, o), ss.InsertKeyFrame(1, s);
+            so.Duration(std::chrono::milliseconds(1)), ss.Duration(std::chrono::milliseconds(1));
+            box.StartAnimation(L"Offset", so);
+            box.StartAnimation(L"Size", ss);
         }
     }
 };
@@ -248,65 +309,20 @@ struct Pill {
 // ---- glass: the desktop behind the taskbar, blurred --------------------------------------------
 //
 // The taskbar window is kept out of screen capture, so desktop duplication of its screen shows
-// what is behind it. A thread copies that strip (GPU to GPU, only when it changed, at most 30 times
-// a second) into a composition surface, which a Gaussian blur effect draws inside the pills.
+// what is behind it. A thread reads that strip back (only when it changed, at most 10 times a
+// second), blurs it once with Direct2D on the GPU DWM composes on into a smaller composition surface, and the pills
+// show that surface. Blurring at capture, not per frame, keeps hover animations cheap on the GPU.
 
-namespace fx = ABI::Windows::Graphics::Effects;
-
-// Direct2D's Gaussian blur as a composition effect (what Win2D's GaussianBlurEffect wraps).
-struct Blur : implements<Blur, Windows::Graphics::Effects::IGraphicsEffect, Windows::Graphics::Effects::IGraphicsEffectSource, fx::IGraphicsEffectD2D1Interop> {
-    float sigma;
-    Windows::Graphics::Effects::IGraphicsEffectSource source;
-    hstring name = L"blur";
-    Blur(float s, Windows::Graphics::Effects::IGraphicsEffectSource src) : sigma(s), source(std::move(src)) {}
-
-    hstring Name() { return name; }
-    void Name(hstring const& n) { name = n; }
-
-    HRESULT STDMETHODCALLTYPE GetEffectId(GUID* id) noexcept override {
-        *id = CLSID_D2D1GaussianBlur;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE GetNamedPropertyMapping(LPCWSTR, UINT*, fx::GRAPHICS_EFFECT_PROPERTY_MAPPING*) noexcept override { return E_INVALIDARG; }
-    HRESULT STDMETHODCALLTYPE GetPropertyCount(UINT* n) noexcept override {
-        *n = 3;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE GetProperty(UINT i, ABI::Windows::Foundation::IPropertyValue** out) noexcept override {
-        try {
-            wf::IInspectable v = i == 0 ? wf::PropertyValue::CreateSingle(sigma)
-                               : i == 1 ? wf::PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED)
-                                        : wf::PropertyValue::CreateUInt32(D2D1_BORDER_MODE_HARD);  // no dark fringe at the edges
-            *out = v.as<ABI::Windows::Foundation::IPropertyValue>().detach();
-            return S_OK;
-        } catch (...) {
-            return E_FAIL;
-        }
-    }
-    HRESULT STDMETHODCALLTYPE GetSource(UINT i, fx::IGraphicsEffectSource** out) noexcept override {
-        if (i != 0) return E_INVALIDARG;
-        *out = source.as<fx::IGraphicsEffectSource>().detach();
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE GetSourceCount(UINT* n) noexcept override {
-        *n = 1;
-        return S_OK;
-    }
-};
-
-constexpr float BLUR_SIGMA = 26;  // heavy, so icons stand out from what is behind
-constexpr DWORD MIN_FRAME_MS = 33;
+constexpr float BLUR_SIGMA = 18;  // in capture pixels: shapes behind still read, as through frosted glass
+constexpr float SATURATION = 1.6f;  // blurring greys colours out; the macOS dock boosts them back
+constexpr ULONGLONG QUIET_MS = 400;  // the glass then lags what is behind by at most this
+constexpr DWORD MIN_FRAME_MS = 100;  // 10 updates a second: plenty for a heavy blur; busy screens behind redrew it 13 times a second
+constexpr UINT SHRINK = 2;  // the surface is this many times smaller; 4 showed blocky gradients
 
 struct Glass {
     RECT strip{};  // the taskbar window, screen pixels
     wuc::CompositionBrush brush{nullptr};
-    std::atomic<bool> quit{false};
-    std::thread worker;
-
-    ~Glass() {
-        quit = true;
-        if (worker.joinable()) worker.join();
-    }
+    std::atomic<bool> quit{false};  // its thread then ends by itself: a draw can take seconds, and the taskbar must not wait for it
 };
 
 static com_ptr<IDXGIOutput1> output_for(HMONITOR mon, com_ptr<IDXGIAdapter1>& adapter_out) {
@@ -347,10 +363,23 @@ static bool touches(IDXGIOutputDuplication* dup, const DXGI_OUTDUPL_FRAME_INFO& 
     return true;
 }
 
+// Logs a failed drawing call, the first few times. True when it worked.
+static bool failed(const wchar_t* what, HRESULT hr) {
+    static std::atomic<int> told;
+    if (FAILED(hr) && told++ < 10) log(L"glass %s failed 0x%08X\n", what, hr);
+    return SUCCEEDED(hr);
+}
+
 // Copies the strip into the surface whenever it changes. Runs until quit; gets a new duplication
 // when Windows takes it away (a mode change, the secure desktop).
-static void copy_loop(Glass* g, com_ptr<ID3D11Device> dev, com_ptr<IDXGIOutput1> out, wuc::CompositionDrawingSurface surface) {
+// dev captures (the screen's own GPU; capD2 is its Direct2D, for the lock); d2 draws (the GPU DWM composes on).
+static void copy_loop(std::shared_ptr<Glass> g, com_ptr<ID3D11Device> dev, com_ptr<ID2D1Device> capD2, com_ptr<ID2D1Device> d2, com_ptr<IDXGIOutput1> out, wuc::CompositionDrawingSurface surface) {
     try {
+        // Screens on one GPU share its device; Direct2D draws on it too, so our own calls take its lock.
+        com_ptr<ID2D1Factory> fac;
+        capD2->GetFactory(fac.put());
+        auto mt = fac.as<ID2D1Multithread>();
+        auto locked = [&](auto&& fn) { mt->Enter(); fn(); mt->Leave(); };
         DXGI_OUTPUT_DESC od;
         out->GetDesc(&od);
         // shortcut: rotated screens are not handled (the strip would come out sideways); rotate it when someone needs that
@@ -364,14 +393,19 @@ static void copy_loop(Glass* g, com_ptr<ID3D11Device> dev, com_ptr<IDXGIOutput1>
         com_ptr<IDXGIOutputDuplication> dup;
         std::vector<BYTE> meta, prev, cur;
         com_ptr<ID3D11Texture2D> staging;  // the strip read back, to tell real changes from our own redraws
+        com_ptr<ID2D1Bitmap1> bitmap;
+        com_ptr<ID2D1Effect> blur, vivid;
+        com_ptr<ID2D1DeviceContext> mine;  // ours, for the blur; the surface's only gets the result
+        com_ptr<ID2D1Bitmap1> done;        // the blurred strip, at the surface's size
+        auto size = surface.Size();
+        UINT sw = (UINT)size.Width, sh = (UINT)size.Height;
         D3D11_TEXTURE2D_DESC sd{box.right - box.left, box.bottom - box.top, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
-        unsigned frames = 0, dirty = 0, copies = 0, reports = 0;
-        ULONGLONG since = GetTickCount64();
         ULONGLONG last = 0;
         bool first = true, stale = false;
+        ULONGLONG quietUntil = 0;  // after a check that found no change, the next waits till then
         while (!g->quit) {
             if (!dup && FAILED(out->DuplicateOutput(dev.get(), dup.put()))) {
-                for (int i = 0; i < 20 && !g->quit; i++) Sleep(50);  // try again in a second; stop promptly
+                for (int i = 0; i < 5 && !g->quit; i++) Sleep(50);  // the thread before this one may still hold it: try again soon
                 continue;
             }
             DXGI_OUTDUPL_FRAME_INFO info;
@@ -380,48 +414,92 @@ static void copy_loop(Glass* g, com_ptr<ID3D11Device> dev, com_ptr<IDXGIOutput1>
             if (hr == DXGI_ERROR_WAIT_TIMEOUT) continue;
             if (FAILED(hr)) {
                 dup = nullptr;  // access lost: start over
+                first = true;
                 continue;
             }
             // While the mouse magnifies icons the taskbar redraws every frame; checking the strip then
             // would read it back 30 times a second on the device the taskbar draws with. Wait.
             bool strip = info.LastPresentTime.QuadPart != 0 && touches(dup.get(), info, box, meta);
-            if (g_hovering > 0) stale |= strip, strip = false;
+            // Something keeps redrawing near some taskbars, and each check reads the strip back: 16 a
+            // second, nearly all unchanged, was most of the glass's cost. After a quiet check, wait.
+            if (g_hovering > 0 || (strip && GetTickCount64() < quietUntil)) stale |= strip, strip = false;
             else if (stale) strip = true, stale = false;
-            if (first || strip) {
+            // The first frames after duplicating come before anything was presented, and are black.
+            if ((first && info.LastPresentTime.QuadPart != 0) || strip) {
                 first = false;
-                dirty++;
                 // Each glass update redraws the taskbar, which DWM reports as a change in the strip
                 // even though the capture leaves the taskbar out. Only a real change is drawn.
                 bool changed = true;
                 auto tex = res.try_as<ID3D11Texture2D>();
                 if (tex && (staging || SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, staging.put())))) {
-                    ctx->CopySubresourceRegion(staging.get(), 0, 0, 0, 0, tex.get(), 0, &box);
+                    locked([&] { ctx->CopySubresourceRegion(staging.get(), 0, 0, 0, 0, tex.get(), 0, &box), ctx->Flush(); });
+                    // A waiting Map holds the device's lock until the GPU is done, and the taskbar's
+                    // thread needs that lock to draw: it froze for up to a second. Ask, and sleep between asks.
                     D3D11_MAPPED_SUBRESOURCE m;
-                    if (SUCCEEDED(ctx->Map(staging.get(), 0, D3D11_MAP_READ, 0, &m))) {
+                    ULONGLONG t0 = GetTickCount64();
+                    HRESULT mh;
+                    auto ask = [&] { locked([&] { mh = ctx->Map(staging.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m); }); return mh; };
+                    while (ask() == DXGI_ERROR_WAS_STILL_DRAWING && !g->quit && GetTickCount64() - t0 < 500)
+                        Sleep(1);
+                    if (SUCCEEDED(mh)) {
                         size_t row = sd.Width * 4;
                         cur.resize(row * sd.Height);
-                        for (UINT y = 0; y < sd.Height; y++) memcpy(cur.data() + y * row, (BYTE*)m.pData + y * m.RowPitch, row);
-                        ctx->Unmap(staging.get(), 0);
+                        locked([&] {
+                            for (UINT y = 0; y < sd.Height; y++) memcpy(cur.data() + y * row, (BYTE*)m.pData + y * m.RowPitch, row);
+                            ctx->Unmap(staging.get(), 0);
+                        });
                         changed = cur != prev;
                         if (changed) std::swap(cur, prev);
+                        quietUntil = changed ? 0 : GetTickCount64() + QUIET_MS;
                     }
                 }
-                if (tex && changed) {
-                    copies++;
-                    com_ptr<ID3D11Texture2D> dst;
-                    POINT at{};
-                    if (SUCCEEDED(interop->BeginDraw(nullptr, __uuidof(ID3D11Texture2D), dst.put_void(), &at))) {
-                        ctx->CopySubresourceRegion(dst.get(), 0, at.x, at.y, 0, tex.get(), 0, &box);
-                        interop->EndDraw();
+                if (tex && changed && prev.size() == (size_t)sd.Width * sd.Height * 4) {  // prev: the strip just read back
+                    {
+                        ULONGLONG t1 = GetTickCount64();
+                        // Blurred on our own context first: drawn inside the surface's BeginDraw, the blur
+                        // took 100-200 ms in Explorer and the taskbar waited out every one of them (a
+                        // copy of these steps outside Explorer froze nothing). Inside it, only a copy.
+                        if (!mine) failed(L"context", d2->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mine.put()));
+                        if (mine && !done)
+                            failed(L"target", mine->CreateBitmap(D2D1::SizeU(sw, sh), nullptr, 0,
+                                D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), done.put()));
+                        // Uploaded from the read-back copy: the capture may be on another GPU than the drawing.
+                        if (mine && !bitmap)
+                            failed(L"bitmap", mine->CreateBitmap(D2D1::SizeU(sd.Width, sd.Height), nullptr, 0,
+                                D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)), bitmap.put()));
+                        if (bitmap) failed(L"upload", bitmap->CopyFromMemory(nullptr, prev.data(), sd.Width * 4));
+                        if (mine && !blur && failed(L"effect", mine->CreateEffect(CLSID_D2D1GaussianBlur, blur.put()))) {
+                            blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, BLUR_SIGMA);
+                            blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);  // no dark fringe at the edges
+                        }
+                        if (blur && !vivid && failed(L"saturation", mine->CreateEffect(CLSID_D2D1Saturation, vivid.put()))) {
+                            vivid->SetValue(D2D1_SATURATION_PROP_SATURATION, SATURATION);
+                            vivid->SetInputEffect(0, blur.get());
+                        }
+                        if (done && bitmap && vivid) {
+                            mine->SetTarget(done.get());
+                            mine->SetDpi(96, 96);  // pixels, like the capture
+                            mine->BeginDraw();
+                            mine->Clear(D2D1::ColorF(0, 0, 0));
+                            mine->SetTransform(D2D1::Matrix3x2F::Scale(1.f / SHRINK, 1.f / SHRINK));
+                            blur->SetInput(0, bitmap.get());
+                            mine->DrawImage(vivid.get(), D2D1_INTERPOLATION_MODE_LINEAR);
+                            failed(L"blur EndDraw", mine->EndDraw());
+                            mine->SetTarget(nullptr);
+                            com_ptr<ID2D1DeviceContext> dc;
+                            POINT at{};
+                            HRESULT hb = interop->BeginDraw(nullptr, __uuidof(ID2D1DeviceContext), dc.put_void(), &at);
+                            if (failed(L"BeginDraw", hb)) {
+                                dc->SetDpi(96, 96);
+                                dc->SetTransform(D2D1::Matrix3x2F::Identity());
+                                dc->DrawBitmap(done.get(), D2D1::RectF((float)at.x, (float)at.y, (float)(at.x + sw), (float)(at.y + sh)), 1, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+                                failed(L"EndDraw", interop->EndDraw());
+                                // A draw on the external screen once took 12 s and it is not known why: keep a trace.
+                                if (static std::atomic<int> told; GetTickCount64() - t1 > 1000 && told++ < 20) log(L"slow glass draw: %llu ms at %ld,%ld\n", GetTickCount64() - t1, g->strip.left, g->strip.top);
+                            }
+                        }
                     }
                 }
-            }
-            frames++;
-            if (GetTickCount64() - since > 60000 && reports < 30) {  // the first half hour, to check the cost
-                log(L"glass %ld,%ld: %u frames, %u in the strip, %u drawn in 60 s\n", g->strip.left, g->strip.top, frames, dirty, copies);
-                frames = dirty = copies = 0;
-                reports++;
-                since = GetTickCount64();
             }
             dup->ReleaseFrame();
             ULONGLONG now = GetTickCount64();
@@ -433,41 +511,76 @@ static void copy_loop(Glass* g, com_ptr<ID3D11Device> dev, com_ptr<IDXGIOutput1>
     }
 }
 
-// Where the taskbar sits when shown. An auto-hiding one slides off the bottom of its screen; the
+// Where the taskbar sits when shown. An auto-hiding one slides off its edge of the screen; the
 // glass keeps the shown place, so sliding in and out does not count as moving.
 static bool shown_rect(HWND bar, RECT* r) {
     if (!GetWindowRect(bar, r)) return false;
     MONITORINFO mi{sizeof mi};
     if (GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &mi)) {
-        LONG h = r->bottom - r->top;
-        r->bottom = mi.rcMonitor.bottom;
-        r->top = r->bottom - h;
+        LONG w = r->right - r->left, h = r->bottom - r->top;
+        auto& m = mi.rcMonitor;
+        switch (g_edge.load()) {
+        case 0: r->left = m.left, r->right = m.left + w; break;
+        case 1: r->top = m.top, r->bottom = m.top + h; break;
+        case 2: r->right = m.right, r->left = m.right - w; break;
+        default: r->bottom = m.bottom, r->top = m.bottom - h;
+        }
     }
     return true;
 }
 
-static std::unique_ptr<Glass> make_glass(HWND bar, const wuc::Compositor& c) {
-    auto g = std::make_unique<Glass>();
+// Making a GPU device takes up to 400 ms, and the taskbar waits meanwhile: keep one per GPU.
+// shortcut: leaked on purpose (releasing devices while the DLL unloads can hang); a few MB in Explorer until it restarts.
+static com_ptr<ID2D1Device> devices_for(IDXGIAdapter1* adapter, com_ptr<ID3D11Device>& dev) {
+    struct Made {
+        LUID gpu;
+        com_ptr<ID3D11Device> dev;
+        com_ptr<ID2D1Device> d2;
+    };
+    static auto& made = *new std::vector<Made>;
+    static std::mutex lock;
+    DXGI_ADAPTER_DESC1 ad;
+    if (FAILED(adapter->GetDesc1(&ad))) return nullptr;
+    std::lock_guard l(lock);
+    for (auto& m : made)
+        if (m.gpu.LowPart == ad.AdapterLuid.LowPart && m.gpu.HighPart == ad.AdapterLuid.HighPart && m.dev->GetDeviceRemovedReason() == S_OK) {
+            dev = m.dev;
+            return m.d2;
+        }
+    com_ptr<ID2D1Factory1> d2f;
+    com_ptr<ID2D1Device> d2;
+    if (FAILED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, dev.put(), nullptr, nullptr)))
+        return nullptr;
+    if (auto mt = dev.try_as<ID3D10Multithread>()) mt->SetMultithreadProtected(TRUE);  // the compositor and each screen's thread use it
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, d2f.put())) || FAILED(d2f->CreateDevice(dev.as<IDXGIDevice>().get(), d2.put())))
+        return nullptr;
+    made.push_back({ad.AdapterLuid, dev, d2});
+    return d2;
+}
+
+static std::shared_ptr<Glass> make_glass(HWND bar, const wuc::Compositor& c) {
+    auto g = std::make_shared<Glass>();
     shown_rect(bar, &g->strip);
     com_ptr<IDXGIAdapter1> adapter;
     auto out = output_for(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), adapter);
     if (!out) return nullptr;
-    com_ptr<ID3D11Device> dev;
-    if (FAILED(D3D11CreateDevice(adapter.get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, dev.put(), nullptr, nullptr)))
-        return nullptr;
-    if (auto mt = dev.try_as<ID3D10Multithread>()) mt->SetMultithreadProtected(TRUE);  // the compositor uses it too
+    com_ptr<ID3D11Device> cap, dev;
+    auto capD2 = devices_for(adapter.get(), cap);
+    if (!capD2) return nullptr;
+    // DWM composes on the main screen's GPU. Surfaces made on another one (the external screen's)
+    // were copied across GPUs on each update, and the taskbar waited for that: up to a second.
+    com_ptr<IDXGIAdapter1> primary;
+    auto d2 = output_for(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), primary) ? devices_for(primary.get(), dev) : nullptr;
+    if (!d2) d2 = capD2;
     wuc::CompositionGraphicsDevice gd{nullptr};
     check_hresult(c.as<ABI::Windows::UI::Composition::ICompositorInterop>()->CreateGraphicsDevice(
-        dev.get(), reinterpret_cast<ABI::Windows::UI::Composition::ICompositionGraphicsDevice**>(put_abi(gd))));
-    auto surface = gd.CreateDrawingSurface({(float)(g->strip.right - g->strip.left), (float)(g->strip.bottom - g->strip.top)},
+        d2.get(), reinterpret_cast<ABI::Windows::UI::Composition::ICompositionGraphicsDevice**>(put_abi(gd))));
+    auto surface = gd.CreateDrawingSurface({std::ceil((g->strip.right - g->strip.left) / (float)SHRINK), std::ceil((g->strip.bottom - g->strip.top) / (float)SHRINK)},
                                            Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, Windows::Graphics::DirectX::DirectXAlphaMode::Premultiplied);
-    auto source = c.CreateSurfaceBrush(surface);
-    source.Stretch(wuc::CompositionStretch::Fill);
-    auto factory = c.CreateEffectFactory(make<Blur>(BLUR_SIGMA, wuc::CompositionEffectSourceParameter(L"src")));
-    auto brush = factory.CreateBrush();
-    brush.SetSourceParameter(L"src", source);
+    auto brush = c.CreateSurfaceBrush(surface);
+    brush.Stretch(wuc::CompositionStretch::Fill);  // back up to the strip's size
     g->brush = brush;
-    g->worker = std::thread(copy_loop, g.get(), dev, out, surface);
+    std::thread(copy_loop, g, cap, capD2, d2, out, surface).detach();  // the DLL is pinned, so its code stays
     return g;
 }
 
@@ -508,50 +621,96 @@ struct Frame : std::enable_shared_from_this<Frame> {
     bool styled = false;
     HWND bar = nullptr;
     bool excluded = false;
-    std::unique_ptr<Glass> glass;
-    RECT shape[2]{};  // the window region last set: only the pills take clicks
+    std::shared_ptr<Glass> glass;
+    RECT shape[3]{};  // the window region last set: the pills, and the strip auto-hide leaves on screen
     weak_ref<wux::Controls::Grid> host;  // ours, behind the buttons and the tray: holds the pills
     struct Icon {
         wuc::Visual visual{nullptr};
         float center, width;  // the button's, along the taskbar, DIP
+        float start, length;  // its tile's, along the taskbar: the whole tab, name and all
+        float mark;           // the icon's middle along the button, which its mark sits under
+        weak_ref<FrameworkElement> button;
     };
     std::vector<Icon> icons;  // worked out on layout, so a mouse move only does arithmetic
     bool hovering = false;
     wuc::ShapeVisual tile{nullptr};  // glide's frosted square behind the icon under the mouse
-    wuc::CompositionRoundedRectangleGeometry tileShape{nullptr};
+    wuc::CompositionRoundedRectangleGeometry tileShape{nullptr}, activeShape{nullptr};
+    float tileAt = 0, tileSize = 0;  // the tiles' start and thickness across the taskbar, host DIP
+    float markAt = 0;                // the marks' middle, the same way
+    float end = 0;                   // the app pill's right end, frame DIP
+    ULONGLONG jump = 0;              // until then the pills don't spring: the taskbar just changed edges
     wuc::Visual tilted{nullptr};  // the icon glide leans
     float tiltedAt = NAN;         // its centre
-    std::optional<wux::Thickness> trayWas;  // the tray's own margin, while ours (TRAY_GAP) is set
     weak_ref<wux::Controls::Grid> handle;   // ours: drag it up or down to resize the icons, as on a Mac
     float dragFrom = NAN;                   // pointer y when the drag began
     int dragSize = 100;                     // g_size then
     float shift = 0;              // the frame's x in host coordinates
     Windows::System::DispatcherQueueTimer settle{nullptr};  // narrows the click region once a shrink has played
-    ULONGLONG since = 0;          // counters, logged once a minute for the first half hour
-    int applies = 0, reports = 0;
-    double busy = 0;              // ms in apply
+    Windows::System::DispatcherQueueTimer watch{nullptr};   // once a second while styled: Explorer replaces the click region
     int mode = -1;                // g_glide when last applied
     int dark = -1;                // g_dark and g_tint when last applied
+    int atEdge = -1;              // g_edge when last applied
+    Windows::System::DispatcherQueueTimer late{nullptr};  // looks again once layout has been quiet: Windows slides its buttons without one
+    ULONGLONG laid = 0;           // when layout last ran
+    wuc::ShapeVisual active{nullptr};      // a fainter tile behind the app in front
+    wuc::CompositionColorBrush tileFill{nullptr};
+    weak_ref<wux::Shapes::Rectangle> line;  // the handle's line
+
+    void drop_glass() {
+        if (glass) std::exchange(glass, nullptr)->quit = true;
+    }
+    // The taskbar went away (a screen was unplugged): its glass stops, and a hover it was in ends.
+    void gone() {
+        drop_glass();
+        if (std::exchange(hovering, false)) g_hovering--;
+    }
+    ~Frame() { gone(); }
 };
 
 // Clicks outside the pills go through to what is behind, as there is no bar on a Mac. Full
 // height, so magnified icons are not cut off.
+static HRGN region_of(const RECT (&parts)[3]) {
+    HRGN r = CreateRectRgn(0, 0, 0, 0);
+    for (auto& w : parts)
+        if (w.right > w.left) {
+            HRGN p = CreateRectRgnIndirect(&w);
+            CombineRgn(r, r, p, RGN_OR);
+            DeleteObject(p);
+        }
+    return r;
+}
+
+// Whether the window still has the region last set: Explorer puts its own there when auto-hide goes on or off.
+static bool region_kept(const Frame& f) {
+    HRGN ours = region_of(f.shape), now = CreateRectRgn(0, 0, 0, 0);
+    bool same = GetWindowRgn(f.bar, now) != ERROR && EqualRgn(ours, now);
+    DeleteObject(ours), DeleteObject(now);
+    return same;
+}
+
 static void set_shape(Frame& f, const FrameworkElement& back, bool settled = false) {
     if (!f.bar) return;
     float scale = (float)back.XamlRoot().RasterizationScale();
     auto o = back.TransformToVisual(nullptr).TransformPoint({0, 0});
     RECT wr;
     GetWindowRect(f.bar, &wr);
-    RECT want[2]{};
+    // The window's 2 px nearest the screen's middle: what auto-hide leaves on screen to catch the mouse.
+    // Clipped to the pills, the taskbar only came back along part of the edge.
+    LONG W = wr.right - wr.left, H = wr.bottom - wr.top;
+    RECT peek[4]{{W - 2, 0, W, H}, {0, H - 2, W, H}, {0, 0, 2, H}, {0, 0, W, 2}};  // by edge: left, top, right, bottom
+    RECT want[3]{{}, {}, peek[max(f.atEdge, 0)]};
     Pill* pills[2] = {f.tasks.get(), f.trayPill.get()};
     for (int i = 0; i < 2; i++)
         if (pills[i] && pills[i]->at.Width > 0)
-            want[i] = {(LONG)std::floor((o.X + pills[i]->at.X) * scale), 0, (LONG)std::ceil((o.X + pills[i]->at.X + pills[i]->at.Width) * scale), wr.bottom - wr.top};
-    if (!memcmp(want, f.shape, sizeof want)) return;
+            want[i] = sideways() ? RECT{0, (LONG)std::floor((o.Y + pills[i]->at.Y) * scale), wr.right - wr.left, (LONG)std::ceil((o.Y + pills[i]->at.Y + pills[i]->at.Height) * scale)}
+                                 : RECT{(LONG)std::floor((o.X + pills[i]->at.X) * scale), 0, (LONG)std::ceil((o.X + pills[i]->at.X + pills[i]->at.Width) * scale), wr.bottom - wr.top};
+    // Up to the end of the screen: Show desktop is there, and flinging the mouse into the corner should reach it.
+    if (want[1].right > want[1].left) (sideways() ? want[1].bottom : want[1].right) = sideways() ? H : W;
+    if (!memcmp(want, f.shape, sizeof want) && region_kept(f)) return;
     bool shrinks = false;
     for (int i = 0; i < 2; i++)
         if (f.shape[i].right > f.shape[i].left && want[i].right > want[i].left) {
-            shrinks |= want[i].left > f.shape[i].left || want[i].right < f.shape[i].right;
+            shrinks |= want[i].left > f.shape[i].left || want[i].right < f.shape[i].right || want[i].top > f.shape[i].top || want[i].bottom < f.shape[i].bottom;
             if (!settled) UnionRect(&want[i], &want[i], &f.shape[i]);
         }
     if (shrinks && !settled && f.queue) {  // clipping the window now would cut the pill mid-spring
@@ -569,16 +728,9 @@ static void set_shape(Frame& f, const FrameworkElement& back, bool settled = fal
         }
         if (!f.settle.IsRunning()) f.settle.Start();  // layout passes come often; restarting would never let it fire
     }
-    if (!memcmp(want, f.shape, sizeof want)) return;
+    if (!memcmp(want, f.shape, sizeof want) && region_kept(f)) return;
     memcpy(f.shape, want, sizeof want);
-    HRGN r = CreateRectRgn(0, 0, 0, 0);
-    for (auto& w : want)
-        if (w.right > w.left) {
-            HRGN p = CreateRectRgnIndirect(&w);
-            CombineRgn(r, r, p, RGN_OR);
-            DeleteObject(p);
-        }
-    SetWindowRgn(f.bar, r, TRUE);  // the window owns r now
+    SetWindowRgn(f.bar, region_of(want), TRUE);  // the window owns it now
 }
 
 static void exclude(Frame& f, bool on) {
@@ -680,6 +832,25 @@ static void magnify(Frame& f, float x /* NAN: mouse left */) {
     }
 }
 
+// Puts a tile behind a button, INSET in from the glass above and below.
+static wfn::float3 tile_offset(const Frame& f, const Frame::Icon& i) {
+    float along = i.start + f.shift;
+    return sideways() ? wfn::float3{f.tileAt, along, 0} : wfn::float3{along, f.tileAt, 0};
+}
+static wfn::float2 tile_extent(const Frame& f, const Frame::Icon& i) {
+    return sideways() ? wfn::float2{f.tileSize, i.length} : wfn::float2{i.length, f.tileSize};
+}
+static void put_tile(const Frame& f, const wuc::ShapeVisual& tile, const wuc::CompositionRoundedRectangleGeometry& shape, const Frame::Icon& i) {
+    auto s = tile_extent(f, i);
+    float r = (f.tileSize + 2 * INSET) * RADIUS - INSET;
+    tile.StopAnimation(L"Offset");
+    tile.Offset(tile_offset(f, i));
+    tile.Size(s);
+    shape.Offset({0.5f, 0.5f});
+    shape.Size({s.x - 1, s.y - 1});
+    shape.CornerRadius({r, r});
+}
+
 // The icon under the mouse gets a frosted tile, which springs from icon to icon, and leans the way
 // the mouse travels.
 // Composition runs the springs, so a mouse move that stays on one icon costs a loop and a compare.
@@ -696,40 +867,37 @@ static void glide(Frame& f, float x /* NAN: mouse left */) {
     auto spring = [&](wfn::float3 to, float damping) {
         auto s = c.CreateSpringVector3Animation();
         s.DampingRatio(damping);
-        s.Period(std::chrono::milliseconds(45));
+        s.Period(std::chrono::milliseconds(55));
         s.FinalValue(to);
         return s;
     };
     auto lean = [&](const wuc::Visual& to, float deg, float damping) {
         auto s = c.CreateSpringScalarAnimation();
         s.DampingRatio(damping);
-        s.Period(std::chrono::milliseconds(45));
+        s.Period(std::chrono::milliseconds(60));
         s.FinalValue(deg);
         to.StartAnimation(L"RotationAngleInDegrees", s);
     };
     bool move = motion();
-    if (f.tilted && move) lean(f.tilted, 0, 0.6f);
+    if (f.tilted && move) lean(f.tilted, 0, 0.9f);
     if (v && move) {
         bool right = std::isnan(f.tiltedAt) ? x < at->center : at->center > f.tiltedAt;  // coming from the left leans right
-        lean(v, right ? TILT : -TILT, 0.4f);  // overshoots a little, then holds
+        lean(v, right ? TILT : -TILT, 0.7f);  // a hint of overshoot, then holds
     }
     f.tilted = v;
     f.tiltedAt = at ? at->center : NAN;
     if (v) {
-        wfn::float3 to{at->center + f.shift - f.tile.Size().x / 2, f.tile.Offset().y, 0};
-        if (f.hovering && move) {
-            f.tile.StartAnimation(L"Offset", spring(to, 0.75f));
-        } else {  // appears in place, then glides
-            f.tile.StopAnimation(L"Offset");
-            f.tile.Offset(to);
-        }
+        if (f.hovering && move && f.tile.Size() == tile_extent(f, *at))
+            f.tile.StartAnimation(L"Offset", spring(tile_offset(f, *at), 1));  // no overshoot: it lands where the mouse is
+        else  // appears in place, then glides
+            put_tile(f, f.tile, f.tileShape, *at);
     }
     if (bool on = v != nullptr; on != f.hovering) {
         f.hovering = on;
         g_hovering += on ? 1 : -1;
         auto fade = c.CreateScalarKeyFrameAnimation();
         fade.InsertKeyFrame(1, on ? 1.f : 0.f);
-        fade.Duration(std::chrono::milliseconds(move ? (on ? 120 : 200) : 1));
+        fade.Duration(std::chrono::milliseconds(move ? (on ? 80 : 200) : 1));
         f.tile.StartAnimation(L"Opacity", fade);
     }
 }
@@ -739,10 +907,12 @@ static void glide(Frame& f, float x /* NAN: mouse left */) {
 static bool shown(const FrameworkElement& b, const FrameworkElement& rep) {
     if (b.ActualWidth() <= 0 || b.Visibility() != wux::Visibility::Visible) return false;
     auto r = bounds(b, rep);
-    bool in = r.X >= -100 && r.X + r.Width <= (float)rep.ActualWidth() + 100;  // slack: our margins at small sizes
-    if (static int told; !in && told++ < 20) log(L"left out a button at %.0f..%.0f of %.0f\n", r.X, r.X + r.Width, rep.ActualWidth());
-    return in;
+    return r.X >= -100 && r.X + r.Width <= (float)rep.ActualWidth() + 100 && r.Y >= -100 && r.Y + r.Height <= (float)rep.ActualHeight() + 100;  // slack: our margins at small sizes
 }
+
+static float tile_size() { return min(ICON * g_size / 100.f + 10, 38.f); }  // 38: with INSET around it, 46 of the bar's 48
+// Windows' buttons are 44 long; what to add on each side for tiles GAP apart.
+static float spread() { return (tile_size() + GAP - 44) / 2; }
 
 static void find_icons(Frame& f, const FrameworkElement& fe, const FrameworkElement& rep) {
     f.icons.clear();
@@ -754,11 +924,19 @@ static void find_icons(Frame& f, const FrameworkElement& fe, const FrameworkElem
         if (!icon) continue;
         auto v = wux::Hosting::ElementCompositionPreview::GetElementVisual(icon);
         float iw = (float)icon.ActualWidth(), ih = (float)icon.ActualHeight();
-        v.CenterPoint({iw / 2, g_glide ? ih / 2 : ih, 0});  // glide turns about the middle; magnify grows upwards
+        // glide turns about the middle; magnify grows away from the screen edge
+        wfn::float3 grow[4]{{0, ih / 2, 0}, {iw / 2, 0, 0}, {iw, ih / 2, 0}, {iw / 2, ih, 0}};
+        v.CenterPoint(g_glide ? wfn::float3{iw / 2, ih / 2, 0} : grow[g_edge]);
         v.ImplicitAnimations(f.hovering ? nullptr : f.grow);
         if (float s = g_size / 100.f; g_glide || !f.hovering) v.Scale({s, s, 1});  // magnify sets it while hovering
-        float w = (float)b.ActualWidth();
-        f.icons.push_back({v, b.TransformToVisual(fe).TransformPoint({w / 2, 0}).X, w});
+        float w = (float)b.ActualWidth(), h = (float)b.ActualHeight();
+        auto c = b.TransformToVisual(fe).TransformPoint({w / 2, h / 2});
+        auto s = icon.TransformToVisual(b).TransformPoint({iw / 2, ih / 2});
+        float mid = sideways() ? c.Y : c.X, width = sideways() ? h : w, mark = sideways() ? s.Y : s.X;
+        // A tab with a name: all of it. Else square around the icon, which is off the middle of a left-aligned Start button.
+        bool named = width > 66;
+        float tile = named ? width + 2 * spread() - GAP : tile_size();
+        f.icons.push_back({v, mid, width, (named ? mid : mid - width / 2 + mark) - tile / 2, tile, mark, make_weak(b)});
     }
 }
 
@@ -782,23 +960,12 @@ static void hide_plates(const wux::DependencyObject& in, float size, bool on, in
     }
 }
 
-// Once, to the log: what a taskbar button is made of on this Windows build.
-static void dump(const wux::DependencyObject& in, int depth = 0) {
-    if (depth > 8) return;
-    int n = VisualTreeHelper::GetChildrenCount(in);
-    for (int i = 0; i < n; i++) {
-        auto c = VisualTreeHelper::GetChild(in, i);
-        auto fe = c.try_as<FrameworkElement>();
-        log(L"%*s%s#%s %.0fx%.0f op %.2f\n", depth * 2, L"", get_class_name(c).c_str(), fe ? fe.Name().c_str() : L"",
-            fe ? fe.ActualWidth() : 0, fe ? fe.ActualHeight() : 0, fe ? fe.Opacity() : 0);
-        dump(c, depth + 1);
-    }
-}
+static void each_label(const wux::DependencyObject& in, const std::function<void(const FrameworkElement&)>& fn, int depth = 0);
 
-// A dock has no square behind each button, and running apps get a small dot rather than a line.
+// A dock has no square behind each button, and running apps get our marks (draw_marks) rather than Windows' line.
 // on: the buttons also spread apart (or close up) with the icon size, so the dock grows with them.
 static void style_buttons(const FrameworkElement& rep, bool on) {
-    float d = on ? 22 * (g_size / 100.f - 1) : 0;  // half of a 44-DIP button's change
+    float d = on ? spread() : 0;
     int n = VisualTreeHelper::GetChildrenCount(rep);
     for (int i = 0; i < n; i++) {
         auto b = VisualTreeHelper::GetChild(rep, i).try_as<FrameworkElement>();
@@ -808,23 +975,136 @@ static void style_buttons(const FrameworkElement& rep, bool on) {
             else bg.ClearValue(UIElement::OpacityProperty());
         }
         hide_plates(b, (float)b.ActualWidth() / 2, on);
+        if (auto multi = find(b, L"MultiWindowElement")) {  // the stacked edge Windows draws for an app with several windows
+            if (on) multi.Opacity(0);
+            else multi.ClearValue(UIElement::OpacityProperty());
+        }
         if (on) {
-            if (wux::Thickness m{d, 0, d, 0}; b.Margin() != m) b.Margin(m);
+            if (wux::Thickness m = sideways() ? wux::Thickness{0, d, 0, d} : wux::Thickness{d, 0, d, 0}; b.Margin() != m) b.Margin(m);
         } else {
             b.ClearValue(FrameworkElement::MarginProperty());
+            if (auto e = icon_of(b).try_as<FrameworkElement>()) e.ClearValue(UIElement::RenderTransformProperty());  // align() moved it
+            each_label(b, [](auto& l) {
+                l.ClearValue(UIElement::RenderTransformProperty());
+                l.ClearValue(UIElement::OpacityProperty());
+                l.ClearValue(wux::Controls::TextBlock::TextTrimmingProperty());
+                l.ClearValue(FrameworkElement::MarginProperty());
+            });
+            wux::Hosting::ElementCompositionPreview::SetElementChildVisual(b, nullptr);
         }
-        if (static bool dumped; on && !dumped && b.ActualWidth() > 0 && get_class_name(b) == L"Taskbar.TaskListButton") {
-            dumped = true;
-            log(L"a taskbar button (margin %.0f, %.0f):\n", b.Margin().Left, b.Margin().Right);
-            dump(b);
+        // Scaled away, not made clear: its opacity and length still tell us what the app is doing.
+        if (auto dot = find(b, L"RunningIndicator"))
+            wux::Hosting::ElementCompositionPreview::GetElementVisual(dot).Scale(on ? wfn::float3{0, 0, 1} : wfn::float3{1, 1, 1});
+    }
+}
+
+// Windows places icons for its own bar, so a thick pill had them touching its edge. Each is moved across the bar to where the pill wants it
+// (at = its middle, in the host's DIP) by a render transform: Windows overwrote a composition Translation
+// on the icons, and a margin would lay the row out again.
+static void each_label(const wux::DependencyObject& in, const std::function<void(const FrameworkElement&)>& fn, int depth) {
+    if (depth > 8) return;
+    int n = VisualTreeHelper::GetChildrenCount(in);
+    for (int i = 0; i < n; i++) {
+        auto c = VisualTreeHelper::GetChild(in, i);
+        std::wstring cls{get_class_name(c)};
+        if (cls.find(L"Badge") != cls.npos) continue;  // a count on the icon
+        if (cls == L"Windows.UI.Xaml.Controls.TextBlock") fn(c.as<FrameworkElement>());
+        else each_label(c, fn, depth + 1);
+    }
+}
+
+static void align(const FrameworkElement& rep, const FrameworkElement& host, bool side, float iconAt, float labelAt) {
+    auto put = [&](const FrameworkElement& e, float at) {
+        auto p = VisualTreeHelper::GetParent(e).try_as<UIElement>();
+        if (!p || e.ActualWidth() <= 0) return;
+        auto o = e.ActualOffset();  // layout only: our transform is not in it
+        auto c = p.TransformToVisual(host).TransformPoint({o.x + (float)e.ActualWidth() / 2, o.y + (float)e.ActualHeight() / 2});
+        double by = at - (side ? c.X : c.Y);
+        auto move = e.RenderTransform().try_as<wux::Media::TranslateTransform>();
+        if (!move) {
+            move = wux::Media::TranslateTransform{};
+            e.RenderTransform(move);
         }
-        if (auto dot = find(b, L"RunningIndicator")) {
-            auto v = wux::Hosting::ElementCompositionPreview::GetElementVisual(dot);
-            float w = (float)dot.ActualWidth(), h = (float)dot.ActualHeight();
-            v.CenterPoint({w / 2, h / 2, 0});
-            v.Scale(on && w > h && h > 0 ? wfn::float3{h / w, 1, 1} : wfn::float3{1, 1, 1});
+        if (std::fabs((side ? move.X() : move.Y()) - by) < 0.1) return;
+        side ? move.X(by) : move.Y(by);
+        side ? move.Y(0) : move.X(0);
+    };
+    int n = VisualTreeHelper::GetChildrenCount(rep);
+    for (int i = 0; i < n; i++) {
+        auto b = VisualTreeHelper::GetChild(rep, i).try_as<FrameworkElement>();
+        if (!b || !shown(b, rep)) continue;
+        if (auto icon = icon_of(b).try_as<FrameworkElement>()) {
+            put(icon, iconAt);
+            if (icon.Name() == L"Icon") each_label(b, [&](auto& l) { put(l, labelAt); });  // else the label is part of what moved
         }
     }
+}
+
+// Under each open app: a dot, two for several windows, a bar for the app in front, which also gets a
+// tile. Each hangs off its button, so it rides along when Windows slides the row. Windows' own line,
+// hidden, says which it is, and lends its colour: the accent in front, a warning when an app wants attention.
+static void draw_marks(Frame& f) {
+    auto host = f.host.get();
+    if (!host) return;
+    bool side = sideways();
+    const Frame::Icon* front = nullptr;
+    for (auto& i : f.icons) {
+        auto b = i.button.get();
+        if (!b) continue;
+        auto dot = find(b, L"RunningIndicator").try_as<wux::Shapes::Rectangle>();
+        bool open = dot && dot.Opacity() > 0 && dot.Visibility() == wux::Visibility::Visible && dot.ActualWidth() > 0;
+        bool ahead = open && max(dot.ActualWidth(), dot.ActualHeight()) >= 12;  // 16 long in front, 6 behind
+        auto multi = find(b, L"MultiWindowElement");
+        bool several = open && multi && multi.Visibility() == wux::Visibility::Visible && multi.ActualWidth() > 0;
+        double strength = ahead ? 1 : g_dark ? 0.78 : 0.88;  // names of the other tabs are a little quieter
+        if (auto name = find(b, L"LabelControl").try_as<wux::Controls::TextBlock>()) {
+            if (name.Opacity() != strength) name.Opacity(strength);
+            if (name.TextTrimming() != wux::TextTrimming::CharacterEllipsis) name.TextTrimming(wux::TextTrimming::CharacterEllipsis);
+            if (wux::Thickness m{0, 0, 4, 0}; name.Margin() != m) name.Margin(m);  // it ran up to the tile's end; this leaves about 8 inside it
+        }
+
+        auto v = wux::Hosting::ElementCompositionPreview::GetElementChildVisual(b).try_as<wuc::ShapeVisual>();
+        if (!open) {
+            if (v) v.IsVisible(false);
+            continue;
+        }
+        winrt::Windows::UI::Color colour{160, 255, 255, 255};
+        if (auto fill = dot.Fill().try_as<wux::Media::SolidColorBrush>()) colour = fill.Color(), colour.A = (uint8_t)(colour.A * fill.Opacity());
+        // An app that wants attention gets the long line too, in Windows' critical red (dark, light): not the app in front.
+        bool alert = (colour.R == 0xFF && colour.G == 0x99 && colour.B == 0xA4) || (colour.R == 0xC4 && colour.G == 0x2B && colour.B == 0x1C);
+        if (ahead && !alert) front = &i;
+        auto at = b.TransformToVisual(host).TransformPoint({0, 0});
+        float across = f.markAt - (side ? at.X : at.Y);
+        if (!v) {
+            auto c = f.root.Compositor();
+            v = c.CreateShapeVisual();
+            for (int k = 0; k < 2; k++) {
+                auto s = c.CreateSpriteShape(c.CreateRoundedRectangleGeometry());
+                s.FillBrush(c.CreateColorBrush());
+                v.Shapes().Append(s);
+            }
+            wux::Hosting::ElementCompositionPreview::SetElementChildVisual(b, v);
+        }
+        v.IsVisible(true);
+        wchar_t now[80];
+        swprintf_s(now, L"%d%d%d %.1f %.1f %02x%02x%02x%02x", ahead, several, side, i.mark, across, colour.A, colour.R, colour.G, colour.B);
+        if (v.Comment() == now) continue;  // drawn like this already
+        v.Comment(now);
+        v.Size({(float)b.ActualWidth() + 8, (float)b.ActualHeight() + 8});  // a shape visual cuts off what is outside it
+        auto put = [&](int k, float middle, float length, float thick) {
+            auto s = v.Shapes().GetAt(k).as<wuc::CompositionSpriteShape>();
+            auto g = s.Geometry().as<wuc::CompositionRoundedRectangleGeometry>();
+            float a = i.mark + middle - length / 2, z = across - thick / 2;
+            g.Offset(side ? wfn::float2{z, a} : wfn::float2{a, z});
+            g.Size(side ? wfn::float2{thick, length} : wfn::float2{length, thick});
+            g.CornerRadius({thick / 2, thick / 2});
+            s.FillBrush().as<wuc::CompositionColorBrush>().Color(colour);
+        };
+        ahead ? put(0, several ? -3.f : 0.f, BAR, BAR_H) : put(0, several ? -3.f : 0.f, DOT, DOT);
+        several ? put(1, ahead ? 7.f : 3.f, DOT, DOT) : put(1, 0, 0, 0);
+    }
+    f.active.Opacity(front ? 0.5f : 0.f);
+    if (front) put_tile(f, f.active, f.activeShape, *front);
 }
 
 static void remove_from_parent(const UIElement& e) {
@@ -848,14 +1128,20 @@ static void restore(Frame& f) {
     f.dragFrom = NAN;
     glide(f, NAN);
     if (f.settle) f.settle.Stop();
+    if (f.watch) f.watch.Stop();
+    if (f.late) f.late.Stop();
     f.tile = nullptr;
+    f.active = nullptr;
+    f.tileFill = nullptr;
     f.tileShape = nullptr;
+    f.activeShape = nullptr;
     f.tiltedAt = NAN;
-    if (auto t = f.tray.get(); t && f.trayWas) t.Margin(*f.trayWas);
-    f.trayWas.reset();
+    for (auto& e : {fe, f.tray.get()})
+        if (e) e.ClearValue(FrameworkElement::RequestedThemeProperty());
     f.mode = -1;
     f.dark = -1;
-    f.glass.reset();
+    f.atEdge = -1;
+    f.drop_glass();
     exclude(f, false);
     if (f.bar) SetWindowRgn(f.bar, nullptr, TRUE);
     memset(f.shape, 0, sizeof f.shape);
@@ -870,6 +1156,7 @@ static void restore(Frame& f) {
 // Stop listening to this taskbar (after restore).
 static void detach(Frame& f) {
     restore(f);
+    if (f.watch) std::exchange(f.watch, nullptr).Stop();
     auto fe = f.frame.get();
     if (!fe) return;
     if (f.layout) fe.LayoutUpdated(std::exchange(f.layout, {}));
@@ -880,7 +1167,11 @@ static void detach(Frame& f) {
 static void for_each_frame(void (*fn)(Frame&));
 static void apply(Frame& f);
 
-// A thin line at the app pill's right end. Dragging it up makes the icons bigger, down smaller; the
+static void show_handle(Frame& f, bool on) {
+    if (auto line = f.line.get(); line && line.Opacity() != (on ? 1 : 0)) line.Opacity(on ? 1 : 0);
+}
+
+// A thin line at the app pill's right end, there when the mouse comes near. Dragging it up makes the icons bigger, down smaller; the
 // size is saved when the mouse lets go, and the other screens follow.
 static void make_handle(Frame& f, const wux::Controls::Panel& outer) {
     wux::Controls::Grid g;
@@ -893,8 +1184,14 @@ static void make_handle(Frame& f, const wux::Controls::Panel& outer) {
     line.Width(1.5);
     line.Height(20);
     line.RadiusX(0.75), line.RadiusY(0.75);
-    line.Fill(wux::Media::SolidColorBrush(winrt::Windows::UI::Color{110, 255, 255, 255}));
+    f.line = line;  // coloured with the glass, in apply
+    line.HorizontalAlignment(wux::HorizontalAlignment::Right);
+    line.Margin({0, 0, (PAD_X - 1.5) / 2, 0});  // in the gap after the last tile
     line.IsHitTestVisible(false);
+    line.Opacity(0);
+    wux::ScalarTransition fade;
+    fade.Duration(std::chrono::milliseconds(120));
+    line.OpacityTransition(fade);
     g.Children().Append(line);
     std::weak_ptr<Frame> self = f.weak_from_this();
     g.PointerPressed([self](const wf::IInspectable& s, const wux::Input::PointerRoutedEventArgs& e) {
@@ -908,9 +1205,10 @@ static void make_handle(Frame& f, const wux::Controls::Panel& outer) {
     g.PointerMoved([self](auto&&, const wux::Input::PointerRoutedEventArgs& e) {
         SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
         auto p = self.lock();
+        if (p) show_handle(*p, true);
         if (!p || std::isnan(p->dragFrom)) return;
         float up = p->dragFrom - e.GetCurrentPoint(nullptr).Position().Y;
-        int size = std::clamp((int)std::lround(p->dragSize + up * 1.5f), 75, 133);
+        int size = std::clamp((int)std::lround(p->dragSize + up * 1.5f), 75, SIZE_MAX_PCT);
         if (size != g_size) {
             g_size = size;
             apply(*p);  // icons, spacing and pills follow the mouse
@@ -921,12 +1219,16 @@ static void make_handle(Frame& f, const wux::Controls::Panel& outer) {
         auto p = self.lock();
         if (!p || std::isnan(p->dragFrom)) return;
         p->dragFrom = NAN;
+        show_handle(*p, false);  // the next mouse move over it brings it back
         DWORD v = g_size;
         RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Pulo\\Taskbar", L"Size", REG_DWORD, &v, sizeof v);
         for_each_frame(apply);  // the tile follows the size, and the other screens
     };
     g.PointerReleased(done);
     g.PointerCaptureLost(done);
+    g.PointerExited([self](auto&&, auto&&) {
+        if (auto p = self.lock(); p && std::isnan(p->dragFrom)) show_handle(*p, false);
+    });
     outer.Children().Append(g);  // on top, so it gets the mouse before the taskbar does
     f.handle = g;
 }
@@ -960,13 +1262,21 @@ static void apply(Frame& f) {
         f.root.Children().InsertAtTop(f.trayPill->root);
         f.tileShape = c.CreateRoundedRectangleGeometry();
         auto ts = c.CreateSpriteShape(f.tileShape);
-        ts.FillBrush(c.CreateColorBrush({56, 255, 255, 255}));
-        ts.StrokeBrush(c.CreateColorBrush({80, 255, 255, 255}));
+        f.tileFill = c.CreateColorBrush();  // coloured with the glass, below
+        ts.FillBrush(f.tileFill);
+        ts.StrokeBrush(c.CreateColorBrush({36, 255, 255, 255}));
         ts.StrokeThickness(1);
         f.tile = c.CreateShapeVisual();
         f.tile.Shapes().Append(ts);
         f.tile.Opacity(0);
         f.root.Children().InsertAtTop(f.tile);
+        f.activeShape = c.CreateRoundedRectangleGeometry();
+        auto as = c.CreateSpriteShape(f.activeShape);
+        as.FillBrush(f.tileFill);
+        f.active = c.CreateShapeVisual();
+        f.active.Shapes().Append(as);
+        f.active.Opacity(0);
+        f.root.Children().InsertBelow(f.active, f.tile);
         // The pills sit on a layer of our own at the very back, under the buttons and the tray alike.
         wux::Controls::Grid host;
         host.IsHitTestVisible(false);
@@ -984,67 +1294,81 @@ static void apply(Frame& f) {
         f.grow = c.CreateImplicitAnimationCollection();
         f.grow.Insert(L"Scale", anim);
 
+        if (f.watch) f.watch.Start();
         log(L"styled a taskbar\n");
         return;  // host is not laid out yet, so transforms to it throw; inserting it brings a layout pass
     }
 
+    int edge = g_edge;
+    bool side = edge == 0 || edge == 2;
+    if (f.atEdge != edge) {  // moved to another edge: what was set for the old one goes
+        glide(f, NAN), magnify(f, NAN);
+        if (f.atEdge >= 0) f.jump = GetTickCount64() + 1500;
+        f.atEdge = edge;
+    }
     style_buttons(rep, true);
     clear_accents();
     find_icons(f, fe, rep);
     auto host = f.host.get();
     if (!host) return;
-    f.shift = fe.TransformToVisual(host).TransformPoint({0, 0}).X;
+    auto s = fe.TransformToVisual(host).TransformPoint({0, 0});
+    f.shift = side ? s.Y : s.X;
     if (int shade = g_dark * 1000 + g_tint; f.dark != shade) {
         f.tasks->shade(g_dark, g_tint);
         f.trayPill->shade(g_dark, g_tint);
+        f.tileFill.Color({(uint8_t)(g_dark ? 56 : 140), 255, 255, 255});
+        if (auto line = f.line.get()) line.Fill(wux::Media::SolidColorBrush(g_dark ? winrt::Windows::UI::Color{110, 255, 255, 255} : winrt::Windows::UI::Color{110, 0, 0, 0}));
         f.dark = shade;
     }
+    // White text on light glass can't be read. Checked on each pass, as the tray may come later than the glass.
+    auto theme = g_dark ? wux::ElementTheme::Dark : wux::ElementTheme::Light;
+    for (auto& e : {fe, f.tray.get()})
+        if (e && e.RequestedTheme() != theme) e.RequestedTheme(theme);
     if (f.mode != (int)g_glide) {  // hover style changed: undo the other one
         magnify(f, NAN);
         glide(f, NAN);
         f.mode = g_glide;
     }
 
-    // The app pill spans the buttons; the tray pill the tray.
-    float h = (float)host.ActualHeight();
-    float ph = std::clamp(40 * g_size / 100.f, 24.f, max(h - 2, 24.f));  // the dock's height grows with its icons, up to the bar's
-    float py = (h - ph) / 2;
-    wf::Rect span{};
-    bool any = false;
-    int n = VisualTreeHelper::GetChildrenCount(rep);
-    for (int i = 0; i < n; i++) {
-        auto b = VisualTreeHelper::GetChild(rep, i).try_as<FrameworkElement>();
-        if (!b || !shown(b, rep)) continue;
-        auto r = bounds(b, host);
-        if (!any) span = r, any = true;
-        else {
-            float x2 = max(span.X + span.Width, r.X + r.Width);
-            span.X = min(span.X, r.X);
-            span.Width = x2 - span.X;
-        }
+    // The app pill spans the buttons; the tray pill the tray. Along: the way the buttons run (x at the
+    // top and bottom, y on a side); across: the bar's thickness.
+    float thick = side ? (float)host.ActualWidth() : (float)host.ActualHeight();
+    float ph = min(tile_size() + 2 * INSET, thick - 2);  // the dock's thickness grows with its icons, up to the bar's
+    float py = (thick - ph) / 2;
+    auto pill = [&](float from, float length, float h) { return side ? wf::Rect{(thick - h) / 2, from, h, length} : wf::Rect{from, (thick - h) / 2, length, h}; };
+    float from = 0, to = 0;
+    bool any = !f.icons.empty();
+    for (auto& i : f.icons) {
+        bool first = &i == &f.icons.front();
+        from = first ? i.start : min(from, i.start), to = first ? i.start + i.length : max(to, i.start + i.length);
     }
-    f.tasks->place(any ? wf::Rect{span.X - PAD_X, py, span.Width + 2 * PAD_X + HANDLE_W, ph} : wf::Rect{});
-    if (auto hd = f.handle.get()) {  // between the last button and the pill's end
-        wux::Thickness m{span.X + span.Width + PAD_X / 2, py, 0, py};
+    bool jump = GetTickCount64() < f.jump;
+    float start = max(from + f.shift - PAD_X, TRAY_GAP), stop = to + f.shift + PAD_X;  // left-aligned buttons begin at the screen's edge, which cut the pill's end off
+    f.tasks->place(any ? pill(start, stop - start, ph) : wf::Rect{}, jump);
+    f.end = stop - f.shift;
+    // shortcut: no size handle on a side (it drags up and down); add a sideways drag if someone wants it there
+    if (auto hd = f.handle.get()) {
+        wux::Thickness m{stop - HANDLE_W, py, 0, py};
         if (hd.Margin() != m) hd.Margin(m);
-        hd.Visibility(any ? wux::Visibility::Visible : wux::Visibility::Collapsed);
+        hd.Visibility(any && !side ? wux::Visibility::Visible : wux::Visibility::Collapsed);
     }
-    if (float t = std::clamp(ICON * g_size / 100.f + 12, 0.f, max(ph - 6, 0.f)); f.tile.Size().y != t) {
-        f.tile.Size({t, t});
-        f.tile.Offset({f.tile.Offset().x, (h - t) / 2, 0});
-        f.tileShape.Offset({0.5f, 0.5f});
-        f.tileShape.Size({t - 1, t - 1});
-        f.tileShape.CornerRadius({8, 8});
-    }
-    if (auto t = f.tray.get(); t && t.ActualWidth() > 0) {
-        if (!f.trayWas) {  // room on the right, so the clock's pill does not run into the screen edge
-            f.trayWas = t.Margin();
-            auto m = *f.trayWas;
-            m.Right += TRAY_GAP + PAD_X / 2;
-            t.Margin(m);
+    float out = edge == 0 || edge == 1 ? -1.f : 1.f;  // across the bar, toward the screen's edge
+    float iconAt = py + ph / 2 - out * ICON_LIFT;
+    f.markAt = py + ph / 2 + out * (ph / 2 - MARK_INSET);
+    f.tileAt = py + INSET, f.tileSize = ph - 2 * INSET;
+    // Magnify scales icons from their outer end, so a resized one is laid out off its middle.
+    align(rep, host, side, iconAt + (g_glide ? 0 : out * ICON / 2 * (g_size / 100.f - 1)), iconAt);
+    for (auto& i : f.icons)  // the row moved under a still mouse (an app came or went): the hover tile goes with its icon
+        if (f.tilted && i.visual == f.tilted && (std::fabs(i.center - f.tiltedAt) > 0.5f || f.tile.Size() != tile_extent(f, i))) {
+            f.tiltedAt = i.center;
+            put_tile(f, f.tile, f.tileShape, i);
         }
+    draw_marks(f);
+    if (auto t = f.tray.get(); t && t.ActualWidth() > 0) {
+        // Ends short of the tray's own end, which is empty but for Show desktop, so its ends look even.
         auto r = bounds(t, host);
-        f.trayPill->place({r.X - PAD_X / 2, py, r.Width + PAD_X, ph});
+        float a = (side ? r.Y : r.X) - TRAY_PAD, z = (side ? (float)host.ActualHeight() : (float)host.ActualWidth()) - TRAY_GAP;
+        f.trayPill->place(pill(a, z - a, min(TRAY_H, thick - 2)), jump);
     } else {
         f.trayPill->place({});
     }
@@ -1055,7 +1379,7 @@ static void apply(Frame& f) {
     RECT wr{};
     bool want = g_blur && f.bar && shown_rect(f.bar, &wr);
     if (f.glass && (!want || !EqualRect(&wr, &f.glass->strip))) {
-        f.glass.reset();
+        f.drop_glass();
         f.tasks->backdrop(nullptr, {}, {});
         f.trayPill->backdrop(nullptr, {}, {});
     }
@@ -1106,17 +1430,9 @@ static void add_frame(const FrameworkElement& fe) {
     f->layout = fe.LayoutUpdated([self](auto&&, auto&&) {
         try {
             if (auto p = self.lock()) {
-                LARGE_INTEGER a, b, hz;
-                QueryPerformanceCounter(&a);
                 apply(*p);
-                QueryPerformanceCounter(&b);
-                QueryPerformanceFrequency(&hz);
-                p->applies++;
-                p->busy += 1000.0 * (b.QuadPart - a.QuadPart) / hz.QuadPart;
-                if (ULONGLONG now = GetTickCount64(); now - p->since >= 60000) {
-                    if (p->since && p->reports++ < 30) log(L"layout %p: %d passes, %.1f ms in 60 s\n", p.get(), p->applies, p->busy);
-                    p->since = now, p->applies = 0, p->busy = 0;
-                }
+                p->laid = GetTickCount64();
+                if (p->styled && p->late && !p->late.IsRunning()) p->late.Start();
             }
         } catch (...) {
         }
@@ -1125,20 +1441,45 @@ static void add_frame(const FrameworkElement& fe) {
         try {
             if (auto p = self.lock(); p && p->styled)
                 if (auto fe = p->frame.get()) {
-                    float x = e.GetCurrentPoint(fe).Position().X;
+                    auto at = e.GetCurrentPoint(fe).Position();
+                    float x = sideways() ? at.Y : at.X;  // along the bar
                     g_glide ? glide(*p, x) : magnify(*p, x);
+                    show_handle(*p, !sideways() && std::fabs(x - p->end) < HANDLE_NEAR);
                 }
         } catch (...) {
         }
     };
     f->exited = [self](auto&&, auto&&) {
         try {
-            if (auto p = self.lock(); p && p->styled) g_glide ? glide(*p, NAN) : magnify(*p, NAN);
+            if (auto p = self.lock(); p && p->styled) g_glide ? glide(*p, NAN) : magnify(*p, NAN), show_handle(*p, false);
         } catch (...) {
         }
     };
     fe.AddHandler(UIElement::PointerMovedEvent(), box_value(f->moved), true);
     fe.AddHandler(UIElement::PointerExitedEvent(), box_value(f->exited), true);
+    f->late = f->queue.CreateTimer();
+    f->late.IsRepeating(false);
+    f->late.Interval(std::chrono::milliseconds(300));
+    f->late.Tick([self](auto&&, auto&&) {
+        try {
+            auto p = self.lock();
+            if (!p || !p->styled) return;
+            if (GetTickCount64() - p->laid < 250) p->late.Start();  // still moving
+            else apply(*p);
+        } catch (...) {
+        }
+    });
+    f->watch = f->queue.CreateTimer();
+    f->watch.Interval(std::chrono::seconds(1));
+    f->watch.Tick([self](auto&&, auto&&) {
+        try {
+            auto p = self.lock();
+            if (!p) return;
+            if (!p->frame.get()) return p->gone(), p->watch.Stop();
+            if (auto host = p->host.get(); host && p->styled) set_shape(*p, host), draw_marks(*p);  // a mark can change colour without a layout pass
+        } catch (...) {
+        }
+    });
     apply(*f);
 }
 
@@ -1314,13 +1655,18 @@ static void start() {
             return;
         }
         HRESULT hr = E_FAIL;
-        for (int i = 1; i <= 100; i++) {
-            wchar_t name[64];
-            swprintf_s(name, L"VisualDiagConnection%d", i);
-            hr = ixde(name, GetCurrentProcessId(), L"", path, CLSID_PuloTap, nullptr);
-            if (hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) break;  // that name is taken: try the next
+        // Every name not found: the taskbar's XAML is not up yet (Explorer just started). Pulo
+        // won't load us again while our window exists, so keep trying for a minute.
+        for (int tries = 0; tries < 30 && !g_dead; tries++, Sleep(2000)) {
+            for (int i = 1; i <= 100; i++) {
+                wchar_t name[64];
+                swprintf_s(name, L"VisualDiagConnection%d", i);
+                hr = ixde(name, GetCurrentProcessId(), L"", path, CLSID_PuloTap, nullptr);
+                if (hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) break;  // that name is taken: try the next
+            }
+            log(L"InitializeXamlDiagnosticsEx 0x%08X (%s)\n", hr, path);
+            if (hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) break;
         }
-        log(L"InitializeXamlDiagnosticsEx 0x%08X (%s)\n", hr, path);
     }).detach();
 }
 

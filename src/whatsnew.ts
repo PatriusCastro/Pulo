@@ -3,6 +3,17 @@
 
 export const NOTES: [version: string, items: string[]][] = [
   [
+    "0.1.10",
+    [
+      "Glass dock: turn the Windows 11 taskbar into a floating glass dock (Settings > Taskbar)",
+      "The dock can stay until a window covers it, then slide away",
+      "Dark or light glass, or follow Windows, with sliders for tint and icon size",
+      "Icons glide or grow under the mouse, and hop when an app starts",
+      "Windows' own taskbar settings, on the same page",
+      "Settings has a new look, with your wallpaper blurred behind it",
+    ],
+  ],
+  [
     "0.1.9",
     [
       "Glass and Frosted look clearer, with See-through and Frost sliders to set them your way",

@@ -153,8 +153,8 @@ export type Settings = {
   taskbar?: Partial<TaskbarStyle>; // the Windows taskbar restyled as a glass dock
 };
 
-export type TaskbarStyle = { on: boolean; magnify: number; blur: boolean; glide: boolean; auto: boolean; dark: boolean; tint: number };
-export const TASKBAR_DEFAULTS: TaskbarStyle = { on: false, magnify: 35, blur: true, glide: true, auto: false, dark: true, tint: 75 };
+export type TaskbarStyle = { on: boolean; magnify: number; blur: boolean; glide: boolean; auto: boolean; dark: boolean; smart: boolean; tint: number };
+export const TASKBAR_DEFAULTS: TaskbarStyle = { on: false, magnify: 35, blur: true, glide: true, auto: false, dark: true, smart: false, tint: 75 };
 export const EMPTY_SETTINGS: Settings = { calendar_url: "", lyrics: false, off: [], ui: null };
 
 const pct = (v: unknown) => (typeof v === "number" && v >= 0 && v <= 100 ? v : null);

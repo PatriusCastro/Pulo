@@ -14,7 +14,7 @@ fn build_tap() {
     let ok = cl
         .args(["/nologo", "/std:c++20", "/EHsc", "/O2", "/MT", "/W4", "/permissive-", "/DUNICODE", "/D_UNICODE"])
         .args(["tap/tap.cpp", "/LD", "/Fotap/out/", "/Fetap/out/pulo_tap.dll"])
-        .args(["/link", "/DEF:tap/tap.def", "WindowsApp.lib", "dwmapi.lib", "user32.lib", "gdi32.lib", "ole32.lib", "oleaut32.lib", "d2d1.lib", "d3d11.lib", "dxgi.lib", "dxguid.lib"])
+        .args(["/link", "/DEF:tap/tap.def", "WindowsApp.lib", "dwmapi.lib", "user32.lib", "gdi32.lib", "ole32.lib", "oleaut32.lib", "comctl32.lib", "d2d1.lib", "d3d11.lib", "dxgi.lib", "dxguid.lib"])
         .status()
         .expect("running cl.exe")
         .success();

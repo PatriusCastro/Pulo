@@ -13,6 +13,7 @@
 #include <windows.h>
 #undef GetCurrentTime // clashes with a XAML method name
 #include <dwmapi.h>
+#include <commctrl.h>
 #include <d2d1_1.h>
 #include <d2d1_1helper.h>
 #include <d2d1effects.h>
@@ -93,6 +94,7 @@ static std::atomic<int> g_magnify{35};  // % the icon under the mouse grows
 static std::atomic<bool> g_blur{true};  // the desktop behind, blurred (hides the taskbar from capture)
 static std::atomic<bool> g_glide{true};  // hover: a tile glides from icon to icon; off: icons magnify
 static std::atomic<bool> g_dark{true};   // glass: dark, as a terminal's acrylic; off: frosted white
+static std::atomic<bool> g_smart{false};  // with Windows' auto-hide on: stay until a window covers the dock
 static std::atomic<int> g_tint{75};      // % the glass's colour covers what is behind
 constexpr int SIZE_MAX_PCT = 125;  // above it there is no room for the marks and INSET in a 48 DIP bar
 static std::atomic<int> g_size{100};     // % of Windows' icon size; set by dragging the handle, saved by us
@@ -134,6 +136,7 @@ static void read_settings() {
     g_blur = reg(L"Blur", 1) != 0;
     g_glide = reg(L"Glide", 1) != 0;
     g_dark = reg(L"Dark", 1) != 0;
+    g_smart = reg(L"Smart", 0) != 0;
     g_tint = (int)std::clamp(reg(L"Tint", 75), 30ul, 95ul);
     g_size = (int)std::clamp(reg(L"Size", 100), 75ul, (unsigned long)SIZE_MAX_PCT);
 }
@@ -660,6 +663,15 @@ struct Frame : std::enable_shared_from_this<Frame> {
     wuc::CompositionColorBrush tileFill{nullptr};
     weak_ref<wux::Shapes::Rectangle> line;  // the handle's line
 
+    // Smart hide (see bar_proc)
+    bool hooked = false;   // bar_proc is on the bar
+    bool away = false;     // Explorer has the bar hidden, whatever we show
+    bool covered = false;  // a window is over the dock
+    int clear = 0;         // checks in a row that found none
+    float slid = 0, from = 0;  // how far out we have the bar, 0-1, and where this slide began
+    ULONGLONG slideAt = 0;
+    Windows::System::DispatcherQueueTimer cover{nullptr}, slide{nullptr};
+
     void drop_glass() {
         if (glass) std::exchange(glass, nullptr)->quit = true;
     }
@@ -1149,6 +1161,164 @@ static void hop(const Frame::Icon& i) {
     s.Begin();
 }
 
+// ---- smart hide -------------------------------------------------------------------------------
+// Windows' auto-hide stays on, so windows get the whole screen, but the bar only leaves while a
+// window covers the dock. Explorer hides the bar as always (moves it out, and hides the child window
+// that draws it); we undo both and it goes on believing the bar is hidden, so the mouse at the edge,
+// Start and notifications bring it in as ever. Switching auto-hide itself on and off instead holds
+// the taskbar up for seconds.
+
+// Where the bar is when slid of the way out: 1 leaves the 2 px that catch the mouse, as Explorer does.
+static POINT bar_place(HWND bar, float slid) {
+    RECT r{};
+    shown_rect(bar, &r);
+    LONG by = std::lround(((sideways() ? r.right - r.left : r.bottom - r.top) - 2) * slid);
+    if (g_edge == 0 || g_edge == 1) by = -by;
+    return sideways() ? POINT{r.left + by, r.top} : POINT{r.left, r.top + by};
+}
+
+// Whether a bar at pos is pushed out over the edge it is on. A bar of another size is on its way to another edge.
+static bool is_out(HWND bar, POINT pos, SIZE size) {
+    RECT r;
+    if (!shown_rect(bar, &r) || size.cx != r.right - r.left || size.cy != r.bottom - r.top) return false;
+    LONG by = sideways() ? pos.x - r.left : pos.y - r.top;
+    if (g_edge == 0 || g_edge == 1) by = -by;
+    return by > 0 && by <= (sideways() ? size.cx : size.cy);
+}
+
+static HWND bar_content(HWND bar) {
+    return FindWindowExW(bar, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr);
+}
+
+static std::shared_ptr<Frame> frame_of(HWND bar) {
+    std::lock_guard l(g_lock);
+    for (auto& p : g_frames)
+        if (p->bar == bar) return p;
+    return nullptr;
+}
+
+// We say where the hidden bar is: it stays, or is in one of our slides.
+static bool ours(const Frame& f) {
+    return f.away && (!f.covered || f.slide.IsRunning());
+}
+
+static LRESULT CALLBACK content_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
+    if (m == WM_NCDESTROY) RemoveWindowSubclass(h, content_proc, id);
+    LRESULT res = DefSubclassProc(h, m, w, l);
+    if (m == WM_WINDOWPOSCHANGED && reinterpret_cast<WINDOWPOS*>(l)->flags & SWP_HIDEWINDOW)
+        if (auto f = frame_of(GetParent(h)); f && ours(*f)) ShowWindow(h, SW_SHOWNA);
+    return res;
+}
+
+static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
+    if (m == WM_NCDESTROY) RemoveWindowSubclass(h, bar_proc, id);
+    LRESULT res = DefSubclassProc(h, m, w, l);
+    if (m == WM_WINDOWPOSCHANGING) {  // after Explorer, whose own handler puts a hidden bar back out
+        auto p = reinterpret_cast<WINDOWPOS*>(l);
+        auto f = p->flags & SWP_NOMOVE ? nullptr : frame_of(h);
+        if (!f) return res;
+        RECT r;
+        GetWindowRect(h, &r);
+        bool keep = p->flags & SWP_NOSIZE, out = is_out(h, {p->x, p->y}, {keep ? r.right - r.left : p->cx, keep ? r.bottom - r.top : p->cy});
+        if (std::exchange(f->away, out) != out) f->slide.Stop(), f->slid = out && f->covered ? 1.f : 0.f;
+        if (ours(*f)) {
+            POINT at = bar_place(h, f->slid);
+            p->x = at.x, p->y = at.y;
+        }
+    }
+    return res;
+}
+
+// Whether an ordinary window lies over either pill, where they are when the bar is in.
+static bool is_covered(const Frame& f) {
+    RECT bar;
+    if (!shown_rect(f.bar, &bar)) return false;
+    struct Look { RECT pills[2]; bool hit; } look{{f.shape[0], f.shape[1]}, false};
+    for (auto& r : look.pills) OffsetRect(&r, bar.left, bar.top);
+    if (POINT at; !f.covered && GetCursorPos(&at) && (PtInRect(&look.pills[0], at) || PtInRect(&look.pills[1], at))) return false;  // in use
+    EnumWindows([](HWND h, LPARAM l) -> BOOL {
+        auto& look = *reinterpret_cast<Look*>(l);
+        RECT r, x;
+        auto over = [&] { return IntersectRect(&x, &r, &look.pills[0]) || IntersectRect(&x, &r, &look.pills[1]); };
+        if (!IsWindowVisible(h) || IsIconic(h) || !GetWindowRect(h, &r) || !over()) return TRUE;
+        if (GetWindowLongPtrW(h, GWL_EXSTYLE) & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return TRUE;  // overlays, the taskbar itself
+        // The desktop, and what the shell shows over it: Start, notifications, Task View.
+        wchar_t cls[64]{};
+        GetClassNameW(h, cls, 64);
+        for (auto skip : {L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"Windows.UI.Core.CoreWindow", L"XamlExplorerHostIslandWindow"})
+            if (!wcscmp(cls, skip)) return TRUE;
+        DWORD cloaked = 0;  // on another virtual desktop
+        if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked) return TRUE;
+        // GetWindowRect counts the invisible resize borders: a window that ends above the dock would touch it.
+        if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof r)) && !over()) return TRUE;
+        look.hit = true;
+        return FALSE;
+    }, (LPARAM)&look);
+    return look.hit;
+}
+
+static void put_bar(Frame& f, float slid) {
+    f.slid = slid;
+    POINT at = bar_place(f.bar, slid);
+    // No WM_WINDOWPOSCHANGING: Explorer would put it back out.
+    SetWindowPos(f.bar, nullptr, at.x, at.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+}
+
+static void slide_step(Frame& f) {
+    if (!f.away) return f.slide.Stop();
+    float to = f.covered ? 1.f : 0.f, t = motion() ? min(1.f, (GetTickCount64() - f.slideAt) / 180.f) : 1.f;
+    float ease = f.covered ? t * t : 1 - (1 - t) * (1 - t);  // leaves gathering speed, arrives slowing down
+    put_bar(f, f.from + (to - f.from) * ease);
+    if (t < 1) return;
+    f.slide.Stop();
+    if (f.covered) ShowWindow(bar_content(f.bar), SW_HIDE);  // as Explorer leaves it
+}
+
+static void look_for_cover(Frame& f) {
+    if (HWND content = bar_content(f.bar); ours(f) && !IsWindowVisible(content)) ShowWindow(content, SW_SHOWNA);  // Explorer can hide it by other ways than content_proc sees
+    bool on = is_covered(f);
+    f.clear = on ? 0 : f.clear + 1;
+    bool covered = on || (f.covered && f.clear < 2);  // back only when it stays clear: windows trade places
+    if (covered == f.covered) return;
+    f.covered = covered;
+    if (!f.away) {  // Explorer has it in, for someone using it. If no one is, its own hide timer (2) takes it out.
+        if (covered) PostMessageW(f.bar, WM_TIMER, 2, 0);
+        return;
+    }
+    if (!covered) ShowWindow(bar_content(f.bar), SW_SHOWNA);
+    f.from = f.slid, f.slideAt = GetTickCount64();
+    f.slide.Start();
+}
+
+static void smart_hide(Frame& f, bool on) {
+    if (on == f.hooked || !f.bar || GetWindowThreadProcessId(f.bar, nullptr) != GetCurrentThreadId()) return;
+    f.hooked = on;
+    HWND content = bar_content(f.bar);
+    if (!on) {
+        f.cover.Stop(), f.slide.Stop();
+        RemoveWindowSubclass(f.bar, bar_proc, 1), RemoveWindowSubclass(content, content_proc, 1);
+        if (f.away) ShowWindow(content, SW_HIDE), put_bar(f, 1);  // hidden, as Explorer believes
+        return;
+    }
+    if (!f.cover) {
+        f.cover = f.queue.CreateTimer(), f.slide = f.queue.CreateTimer();
+        f.cover.Interval(std::chrono::milliseconds(250));
+        f.slide.Interval(std::chrono::milliseconds(8));
+        f.cover.Tick([w = f.weak_from_this()](auto&&, auto&&) {
+            if (auto p = w.lock()) look_for_cover(*p);
+        });
+        f.slide.Tick([w = f.weak_from_this()](auto&&, auto&&) {
+            if (auto p = w.lock()) slide_step(*p);
+        });
+    }
+    RECT r;
+    GetWindowRect(f.bar, &r);
+    f.away = is_out(f.bar, {r.left, r.top}, {r.right - r.left, r.bottom - r.top});
+    f.covered = f.away, f.slid = f.away ? 1.f : 0.f, f.clear = 1;  // a first look that finds it clear brings it in
+    SetWindowSubclass(f.bar, bar_proc, 1, 0), SetWindowSubclass(content, content_proc, 1, 0);
+    f.cover.Start();
+}
+
 static void restore(Frame& f) {
     auto fe = f.frame.get();
     if (!f.styled || !fe) return;
@@ -1176,6 +1346,7 @@ static void restore(Frame& f) {
     f.mode = -1;
     f.dark = -1;
     f.atEdge = -1;
+    smart_hide(f, false);
     f.drop_glass();
     exclude(f, false);
     if (f.bar) SetWindowRgn(f.bar, nullptr, TRUE);
@@ -1412,6 +1583,7 @@ static void apply(Frame& f) {
 
     // Glass: started once the window is known, started again when the taskbar moves or resizes.
     if (!f.bar) f.bar = window_of(fe);
+    smart_hide(f, g_smart);
     set_shape(f, host);
     RECT wr{};
     bool want = g_blur && f.bar && shown_rect(f.bar, &wr);

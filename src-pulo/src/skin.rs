@@ -40,12 +40,13 @@ pub struct Style {
     pub glide: bool,  // hover: a tile glides between icons; false: icons magnify
     pub auto: bool,   // glass: dark or light with Windows' own taskbar theme; false: `dark` says which
     pub dark: bool,   // glass: dark, as a terminal's acrylic; false: frosted white
+    pub smart: bool,  // with Windows' auto-hide on: stay until a window covers the dock
     pub tint: u32,    // % the glass's colour covers what is behind, 30-95 (light: from 55)
 }
 
 impl Default for Style {
     fn default() -> Self {
-        Self { on: false, magnify: 35, blur: true, glide: true, auto: false, dark: true, tint: 75 }
+        Self { on: false, magnify: 35, blur: true, glide: true, auto: false, dark: true, smart: false, tint: 75 }
     }
 }
 
@@ -80,14 +81,14 @@ pub fn apply(app: &AppHandle, s: &Style) {
 
 fn show(s: &Style) {
     let dark = s.dark_now();
-    write(s.on, s.magnify.min(60), s.blur, s.glide, dark, s.tint.clamp(if dark { 30 } else { 55 }, 95)); // light glass has dark text, which a thinner tint over a dark desktop would hide
+    write(s.on, s.magnify.min(60), s.blur, s.glide, dark, s.smart, s.tint.clamp(if dark { 30 } else { 55 }, 95)); // light glass has dark text, which a thinner tint over a dark desktop would hide
     *SHOWN.lock().unwrap() = Some((s.clone(), dark));
 }
 
 /// On quit and on a panic: give the taskbar its own look back. The DLL stays loaded, idle.
 pub fn off() {
     ON.store(false, Relaxed);
-    write(false, 0, false, false, true, 75);
+    write(false, 0, false, false, true, false, 75);
     tell();
 }
 
@@ -127,10 +128,10 @@ fn tell() -> bool {
     unsafe { PostMessageW(Some(h), WM_TAP_APPLY, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
-fn write(on: bool, magnify: u32, blur: bool, glide: bool, dark: bool, tint: u32) {
+fn write(on: bool, magnify: u32, blur: bool, glide: bool, dark: bool, smart: bool, tint: u32) {
     // Owner: the DLL drops the style when this process ends, however it ends.
     let owner = std::process::id();
-    for (name, v) in [(w!("On"), on as u32), (w!("Magnify"), magnify), (w!("Blur"), blur as u32), (w!("Glide"), glide as u32), (w!("Dark"), dark as u32), (w!("Tint"), tint), (w!("Owner"), owner)] {
+    for (name, v) in [(w!("On"), on as u32), (w!("Magnify"), magnify), (w!("Blur"), blur as u32), (w!("Glide"), glide as u32), (w!("Dark"), dark as u32), (w!("Smart"), smart as u32), (w!("Tint"), tint), (w!("Owner"), owner)] {
         unsafe {
             let _ = RegSetKeyValueW(HKEY_CURRENT_USER, w!("Software\\Pulo\\Taskbar"), name, REG_DWORD.0, Some(&v as *const u32 as _), 4);
         }

@@ -177,6 +177,11 @@ const APP_COLORS = ["#2f7bf6", "#f5a524", "#22b07d", "#8b5cf6", "#e5484d", "#12a
 /** The dock as the choices below set it, at its real size, along the bottom of half a picture and
  *  half a white window. The third icon shows what hovering does. Figures as in tap/tap.cpp. */
 // Light glass has dark text, which a thinner tint over a dark desktop would hide (skin.rs apply).
+const HIDE_HELP = [
+  "It stays on screen, and windows end at its edge",
+  "It stays until a window covers it, then slides in when the mouse reaches its edge of the screen",
+  "It slides in when the mouse reaches its edge of the screen",
+];
 const minTint = (dark: boolean) => (dark ? 30 : 55);
 
 function DockPreview({ bar, size }: { bar: TaskbarStyle; size: number }) {
@@ -321,6 +326,7 @@ export default function Settings() {
   // Windows' own taskbar settings, read from and written to Windows (skin.rs).
   const [win, setWin] = useState<Record<string, number> | null>(null);
   const dark = bar.auto ? !win?.Light : bar.dark; // the glass showing now
+  const hide = !win?.AutoHide ? 0 : bar.on && bar.smart ? 1 : 2; // smart hide is the dock's, on top of Windows' auto-hide
   const setWinBar = (name: string, value: number) => {
     setWin((w) => (w ? { ...w, [name]: value } : w));
     invoke("set_windows_taskbar", { name, value }).catch(() => invoke<Record<string, number>>("windows_taskbar").then(setWin, () => {}));
@@ -565,7 +571,17 @@ export default function Settings() {
               <Row label="Position" help="The edge of the screen it sits on">
                 <Choice label="Position" value={win.TaskbarLocation} options={[[3, "Bottom"], [1, "Top"], [0, "Left"], [2, "Right"]]} onChange={(v) => setWinBar("TaskbarLocation", v)} />
               </Row>
-              <Switch label="Automatically hide the taskbar" help="It slides in when the mouse reaches its edge of the screen" checked={!!win.AutoHide} onChange={(on) => setWinBar("AutoHide", +on)} />
+              <Row label="Hide the taskbar" help={win.TaskbarLocation === 3 ? HIDE_HELP[hide] : "Windows can only hide it at the bottom of the screen"}>
+                {win.TaskbarLocation === 3 && <Choice
+                  label="Hide the taskbar"
+                  value={hide}
+                  options={bar.on ? [[0, "Never"], [1, "When covered"], [2, "Always"]] : [[0, "Never"], [2, "Always"]]}
+                  onChange={(v) => {
+                    if (bar.on) setTaskbar({ smart: v === 1 });
+                    if (!!win.AutoHide !== v > 0) setWinBar("AutoHide", +(v > 0)); // Windows takes a second or two over it
+                  }}
+                />}
+              </Row>
               <Row label="Alignment" help="Where the apps sit along the taskbar">
                 <Choice label="Alignment" value={win.TaskbarAl} options={[[0, "Left"], [1, "Center"]]} onChange={(v) => setWinBar("TaskbarAl", v)} />
               </Row>

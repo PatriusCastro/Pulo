@@ -736,12 +736,13 @@ fn set_window(
 
 /// Save the taskbar style (skin.rs).
 #[tauri::command]
-fn set_taskbar(app: AppHandle, on: Option<bool>, magnify: Option<u32>, blur: Option<bool>, glide: Option<bool>, dark: Option<bool>, tint: Option<u32>) -> Result<(), String> {
+fn set_taskbar(app: AppHandle, on: Option<bool>, magnify: Option<u32>, blur: Option<bool>, glide: Option<bool>, auto: Option<bool>, dark: Option<bool>, tint: Option<u32>) -> Result<(), String> {
     let mut s = load_settings(&app);
     s.taskbar.on = on.unwrap_or(s.taskbar.on);
     s.taskbar.magnify = magnify.unwrap_or(s.taskbar.magnify).min(60);
     s.taskbar.blur = blur.unwrap_or(s.taskbar.blur);
     s.taskbar.glide = glide.unwrap_or(s.taskbar.glide);
+    s.taskbar.auto = auto.unwrap_or(s.taskbar.auto);
     s.taskbar.dark = dark.unwrap_or(s.taskbar.dark);
     s.taskbar.tint = tint.unwrap_or(s.taskbar.tint).clamp(30, 95);
     save_settings(&app, &s)

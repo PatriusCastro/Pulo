@@ -320,6 +320,7 @@ export default function Settings() {
 
   // Windows' own taskbar settings, read from and written to Windows (skin.rs).
   const [win, setWin] = useState<Record<string, number> | null>(null);
+  const dark = bar.auto ? !win?.Light : bar.dark; // the glass showing now
   const setWinBar = (name: string, value: number) => {
     setWin((w) => (w ? { ...w, [name]: value } : w));
     invoke("set_windows_taskbar", { name, value }).catch(() => invoke<Record<string, number>>("windows_taskbar").then(setWin, () => {}));
@@ -498,21 +499,24 @@ export default function Settings() {
         {/* Everything below only means something with the dock on: one switch disables it all. */}
         <fieldset className="deps" disabled={!bar.on}>
           <legend className="sr">Dock options</legend>
-          <DockPreview bar={bar} size={dockSize} />
+          <DockPreview bar={{ ...bar, dark }} size={dockSize} />
           <h3 className="group-title">Look</h3>
           <div className="card">
-            <Row label="Glass" help={bar.dark ? "Dark, like a terminal's blurred background" : "Frosted white, like the macOS dock"}>
+            <Row label="Glass" help={bar.auto ? `Follows the Windows theme, ${dark ? "dark" : "light"} right now` : dark ? "Dark, like a terminal's blurred background" : "Frosted white, like the macOS dock"}>
               <div className="seg" role="radiogroup" aria-label="Glass">
-                {([true, false] as const).map((d) => (
-                  <label key={String(d)} className={bar.dark === d ? "on" : ""}>
-                    <input type="radio" name="glass" className="sr" checked={bar.dark === d} onChange={() => setTaskbar({ dark: d })} />
-                    {d ? "Dark" : "Light"}
-                  </label>
-                ))}
+                {([["Auto", { auto: true }], ["Dark", { auto: false, dark: true }], ["Light", { auto: false, dark: false }]] as const).map(([name, set]) => {
+                  const on = name === (bar.auto ? "Auto" : bar.dark ? "Dark" : "Light");
+                  return (
+                    <label key={name} className={on ? "on" : ""}>
+                      <input type="radio" name="glass" className="sr" checked={on} onChange={() => setTaskbar(set)} />
+                      {name}
+                    </label>
+                  );
+                })}
               </div>
             </Row>
-            <Row label="Tint" help={`${Math.max(bar.tint, minTint(bar.dark))}%. Higher hides more of what's behind, so icons and the clock stand out`}>
-              <input type="range" min={minTint(bar.dark)} max={95} step={5} aria-label="Tint" value={Math.max(bar.tint, minTint(bar.dark))} onChange={(e) => setTaskbar({ tint: Number(e.target.value) })} />
+            <Row label="Tint" help={`${Math.max(bar.tint, minTint(dark))}%. Higher hides more of what's behind, so icons and the clock stand out`}>
+              <input type="range" min={minTint(dark)} max={95} step={5} aria-label="Tint" value={Math.max(bar.tint, minTint(dark))} onChange={(e) => setTaskbar({ tint: Number(e.target.value) })} />
             </Row>
             <Row label="Icon size" help={`${dockSize}%. Or point at the dock's right end and drag the line there up or down`}>
               <input

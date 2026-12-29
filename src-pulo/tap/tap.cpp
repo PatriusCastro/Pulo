@@ -37,6 +37,7 @@
 #include <winrt/Windows.UI.Xaml.Hosting.h>
 #include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Media.Animation.h>
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <algorithm>
 #include <atomic>
@@ -150,6 +151,7 @@ constexpr float TRAY_PAD = 3.5f;  // tray pill's reach before the tray, which ha
 constexpr float TRAY_H = 42;   // the tray pill's thickness: the clock and tray icons do not follow the icon size, DIP
 constexpr float HANDLE_W = PAD_X;  // the resize handle: the empty right end of the app pill
 constexpr float HANDLE_NEAR = 32;  // it shows with the mouse this close to that end
+constexpr float HOP = 7;       // how far an icon jumps when its app is launched: what the bar has room for at the largest size, DIP
 constexpr float ICON = 24;     // Windows' taskbar icon, DIP
 constexpr float DOT = 3.5f;      // an open app's mark, DIP; two of them for several windows
 constexpr float BAR = 12, BAR_H = 3;  // the mark of the app in front
@@ -617,7 +619,8 @@ struct Frame : std::enable_shared_from_this<Frame> {
     wuc::ContainerVisual root{nullptr};
     wuc::ImplicitAnimationCollection grow{nullptr};
     event_token layout{};
-    wux::Input::PointerEventHandler moved{nullptr}, exited{nullptr};
+    wux::Input::PointerEventHandler moved{nullptr}, exited{nullptr}, pressed{nullptr}, released{nullptr};
+    float pressedAt = NAN;  // where along the taskbar the left button went down
     bool styled = false;
     HWND bar = nullptr;
     bool excluded = false;
@@ -630,6 +633,7 @@ struct Frame : std::enable_shared_from_this<Frame> {
         float start, length;  // its tile's, along the taskbar: the whole tab, name and all
         float mark;           // the icon's middle along the button, which its mark sits under
         weak_ref<FrameworkElement> button;
+        bool open = false;    // has a window (draw_marks)
     };
     std::vector<Icon> icons;  // worked out on layout, so a mouse move only does arithmetic
     bool hovering = false;
@@ -1053,6 +1057,7 @@ static void draw_marks(Frame& f) {
         if (!b) continue;
         auto dot = find(b, L"RunningIndicator").try_as<wux::Shapes::Rectangle>();
         bool open = dot && dot.Opacity() > 0 && dot.Visibility() == wux::Visibility::Visible && dot.ActualWidth() > 0;
+        i.open = open;
         bool ahead = open && max(dot.ActualWidth(), dot.ActualHeight()) >= 12;  // 16 long in front, 6 behind
         auto multi = find(b, L"MultiWindowElement");
         bool several = open && multi && multi.Visibility() == wux::Visibility::Visible && multi.ActualWidth() > 0;
@@ -1114,6 +1119,36 @@ static void remove_from_parent(const UIElement& e) {
     }
 }
 
+// A click on an app that is not open: its icon hops, away from the screen's edge, so the click is seen
+// to have worked before the app's window comes.
+static void hop(const Frame::Icon& i) {
+    auto b = i.button.get();
+    if (!b || i.open || get_class_name(b) != L"Taskbar.TaskListButton" || !motion()) return;  // Start, Search and the like open at once
+    auto icon = icon_of(b);
+    auto move = icon ? icon.RenderTransform().try_as<wux::Media::TranslateTransform>() : nullptr;  // align() put it there
+    if (!move) return;
+    double rest = sideways() ? move.X() : move.Y(), up = g_edge == 0 || g_edge == 1 ? HOP : -HOP;
+    wux::Media::Animation::DoubleAnimationUsingKeyFrames a;
+    auto key = [&](int ms, double at, wux::Media::Animation::EasingMode mode) {
+        wux::Media::Animation::EasingDoubleKeyFrame k;
+        wux::Media::Animation::QuadraticEase ease;
+        ease.EasingMode(mode);
+        k.EasingFunction(ease);
+        k.KeyTime(wux::Media::Animation::KeyTimeHelper::FromTimeSpan(std::chrono::milliseconds(ms)));
+        k.Value(at);
+        a.KeyFrames().Append(k);
+    };
+    using enum wux::Media::Animation::EasingMode;
+    key(150, rest + up, EaseOut), key(300, rest, EaseIn);              // up and down, as a thrown ball
+    key(390, rest + up * 0.3, EaseOut), key(480, rest, EaseIn);  // and a small second one
+    a.FillBehavior(wux::Media::Animation::FillBehavior::Stop);  // align()'s own value holds again after
+    wux::Media::Animation::Storyboard::SetTarget(a, move);
+    wux::Media::Animation::Storyboard::SetTargetProperty(a, sideways() ? L"X" : L"Y");
+    wux::Media::Animation::Storyboard s;
+    s.Children().Append(a);
+    s.Begin();
+}
+
 static void restore(Frame& f) {
     auto fe = f.frame.get();
     if (!f.styled || !fe) return;
@@ -1162,6 +1197,8 @@ static void detach(Frame& f) {
     if (f.layout) fe.LayoutUpdated(std::exchange(f.layout, {}));
     if (f.moved) fe.RemoveHandler(UIElement::PointerMovedEvent(), box_value(std::exchange(f.moved, nullptr)));
     if (f.exited) fe.RemoveHandler(UIElement::PointerExitedEvent(), box_value(std::exchange(f.exited, nullptr)));
+    if (f.pressed) fe.RemoveHandler(UIElement::PointerPressedEvent(), box_value(std::exchange(f.pressed, nullptr)));
+    if (f.released) fe.RemoveHandler(UIElement::PointerReleasedEvent(), box_value(std::exchange(f.released, nullptr)));
 }
 
 static void for_each_frame(void (*fn)(Frame&));
@@ -1455,6 +1492,32 @@ static void add_frame(const FrameworkElement& fe) {
         } catch (...) {
         }
     };
+    f->pressed = [self](auto&&, const wux::Input::PointerRoutedEventArgs& e) {
+        try {
+            auto p = self.lock();
+            auto fe = p ? p->frame.get() : nullptr;
+            if (!fe) return;
+            auto at = e.GetCurrentPoint(fe);
+            bool left = at.Properties().PointerUpdateKind() == winrt::Windows::UI::Input::PointerUpdateKind::LeftButtonPressed;
+            p->pressedAt = !left ? NAN : sideways() ? at.Position().Y : at.Position().X;
+        } catch (...) {
+        }
+    };
+    f->released = [self](auto&&, const wux::Input::PointerRoutedEventArgs& e) {
+        try {
+            auto p = self.lock();
+            auto fe = p ? p->frame.get() : nullptr;
+            if (!fe || !p->styled) return;
+            auto at = e.GetCurrentPoint(fe).Position();
+            float x = sideways() ? at.Y : at.X, from = std::exchange(p->pressedAt, NAN);
+            if (!(std::fabs(x - from) < 8)) return;  // not a left click, or a drag that reorders the row
+            for (auto& i : p->icons)
+                if (std::fabs(x - i.center) <= i.width / 2) return hop(i);
+        } catch (...) {
+        }
+    };
+    fe.AddHandler(UIElement::PointerPressedEvent(), box_value(f->pressed), true);
+    fe.AddHandler(UIElement::PointerReleasedEvent(), box_value(f->released), true);
     fe.AddHandler(UIElement::PointerMovedEvent(), box_value(f->moved), true);
     fe.AddHandler(UIElement::PointerExitedEvent(), box_value(f->exited), true);
     f->late = f->queue.CreateTimer();

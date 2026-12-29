@@ -38,26 +38,34 @@ pub struct Style {
     pub magnify: u32, // % the icon under the mouse grows, 0-60
     pub blur: bool,   // the desktop behind, blurred; hides the taskbar from screen capture
     pub glide: bool,  // hover: a tile glides between icons; false: icons magnify
+    pub auto: bool,   // glass: dark or light with Windows' own taskbar theme; false: `dark` says which
     pub dark: bool,   // glass: dark, as a terminal's acrylic; false: frosted white
     pub tint: u32,    // % the glass's colour covers what is behind, 30-95 (light: from 55)
 }
 
 impl Default for Style {
     fn default() -> Self {
-        Self { on: false, magnify: 35, blur: true, glide: true, dark: true, tint: 75 }
+        Self { on: false, magnify: 35, blur: true, glide: true, auto: false, dark: true, tint: 75 }
+    }
+}
+
+impl Style {
+    fn dark_now(&self) -> bool {
+        if self.auto { !crate::tools::light(w!("SystemUsesLightTheme")) } else { self.dark }
     }
 }
 
 const WM_TAP_APPLY: u32 = WM_APP + 1;
 
 static ON: AtomicBool = AtomicBool::new(false);
+static SHOWN: Mutex<Option<(Style, bool)>> = Mutex::new(None); // the style last sent, and whether its glass was dark
 static DLL: Mutex<Option<PathBuf>> = Mutex::new(None);
 static NEXT_TRY: AtomicU64 = AtomicU64::new(0);
 
 /// After saving settings and at start.
 pub fn apply(app: &AppHandle, s: &Style) {
     ON.store(s.on, Relaxed);
-    write(s.on, s.magnify.min(60), s.blur, s.glide, s.dark, s.tint.clamp(if s.dark { 30 } else { 55 }, 95)); // light glass has dark text, which a thinner tint over a dark desktop would hide
+    show(s);
     {
         let mut dll = DLL.lock().unwrap();
         if dll.is_none() {
@@ -70,6 +78,12 @@ pub fn apply(app: &AppHandle, s: &Style) {
     }
 }
 
+fn show(s: &Style) {
+    let dark = s.dark_now();
+    write(s.on, s.magnify.min(60), s.blur, s.glide, dark, s.tint.clamp(if dark { 30 } else { 55 }, 95)); // light glass has dark text, which a thinner tint over a dark desktop would hide
+    *SHOWN.lock().unwrap() = Some((s.clone(), dark));
+}
+
 /// On quit and on a panic: give the taskbar its own look back. The DLL stays loaded, idle.
 pub fn off() {
     ON.store(false, Relaxed);
@@ -77,9 +91,17 @@ pub fn off() {
     tell();
 }
 
-/// Every second from the tick thread: load the DLL again after Explorer restarts.
+/// Every second from the tick thread: follow Windows' theme, and load the DLL again after Explorer restarts.
 pub fn tick() {
-    if !ON.load(Relaxed) || window().is_some() {
+    if !ON.load(Relaxed) {
+        return;
+    }
+    let turned = SHOWN.lock().unwrap().as_ref().filter(|(s, dark)| s.dark_now() != *dark).map(|(s, _)| s.clone());
+    if let Some(s) = turned {
+        show(&s);
+        tell();
+    }
+    if window().is_some() {
         return;
     }
     let now = unsafe { GetTickCount64() };
@@ -164,6 +186,7 @@ pub fn windows_bar() -> std::collections::HashMap<String, u32> {
             (name.to_string(), if ok { v.min(max) } else { def })
         })
         .collect();
+    all.insert("Light".into(), crate::tools::light(w!("SystemUsesLightTheme")) as u32); // read only: what Auto glass follows
     all.insert("AutoHide".into(), (appbar(ABM_GETSTATE, 0) & ABS_AUTOHIDE != 0) as u32);
     all
 }

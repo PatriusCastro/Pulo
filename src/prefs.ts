@@ -150,7 +150,11 @@ export type Settings = {
   hide_browsers?: boolean; // hidden while a browser is in front
   hide_maximized?: boolean; // hidden while the window in front is maximized
   hide_apps?: { exe: string; name: string }[]; // hidden while one of these is in front
+  taskbar?: Partial<TaskbarStyle>; // the Windows taskbar restyled as a glass dock
 };
+
+export type TaskbarStyle = { on: boolean; magnify: number; blur: boolean; glide: boolean; auto: boolean; dark: boolean; smart: boolean; tint: number };
+export const TASKBAR_DEFAULTS: TaskbarStyle = { on: false, magnify: 35, blur: true, glide: true, auto: false, dark: true, smart: false, tint: 75 };
 export const EMPTY_SETTINGS: Settings = { calendar_url: "", lyrics: false, off: [], ui: null };
 
 const pct = (v: unknown) => (typeof v === "number" && v >= 0 && v <= 100 ? v : null);

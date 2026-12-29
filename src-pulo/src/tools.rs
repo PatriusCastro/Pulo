@@ -29,12 +29,17 @@ pub struct State {
 
 const THEME: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
 
-fn dark() -> bool {
+/// Windows' light theme, for apps (AppsUseLightTheme) or the taskbar and Start (SystemUsesLightTheme).
+pub fn light(what: PCWSTR) -> bool {
     let (mut v, mut n) = (1u32, 4u32);
     unsafe {
-        let _ = RegGetValueW(HKEY_CURRENT_USER, THEME, w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as _), Some(&mut n));
+        let _ = RegGetValueW(HKEY_CURRENT_USER, THEME, what, RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as _), Some(&mut n));
     }
-    v == 0
+    v != 0
+}
+
+fn dark() -> bool {
+    !light(w!("AppsUseLightTheme"))
 }
 
 /// Same switch as Settings > Personalization > Colors: apps and Windows together.

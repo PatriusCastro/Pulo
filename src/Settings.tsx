@@ -2,16 +2,66 @@ import { Fragment, useEffect, useId, useMemo, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
 import { parseIcs } from "./ics";
-import { ACCENTS, accentOf, COST, EMPTY_SETTINGS, FEATURES, GROUPS, MATERIALS, MAX_SHORTCUTS, LOOKS, MOVES, PRESETS, prefsOf, SHORTCUTS, STYLES, surfaceVars, TAB_LABEL, type Prefs, type Settings as Saved } from "./prefs";
+import { ACCENTS, accentOf, COST, EMPTY_SETTINGS, FEATURES, GROUPS, MATERIALS, MAX_SHORTCUTS, LOOKS, MOVES, PRESETS, prefsOf, TASKBAR_DEFAULTS, SHORTCUTS, STYLES, surfaceVars, TAB_LABEL, type Prefs, type Settings as Saved, type TaskbarStyle } from "./prefs";
 import { ICONS, Icon } from "./icons";
 import { Pet } from "./extras";
 import "./settings.css";
+
+// In Pulo the window has Windows' acrylic behind it (lib.rs open_window), so the page leaves its
+// background clear; in a plain browser it keeps its own.
+if ("__TAURI_INTERNALS__" in window) {
+  document.documentElement.classList.add("backdrop");
+  void wallpaperBackdrop();
+}
+
+// Windows can turn its acrylic off for every app, which leaves the window flat grey. So the page
+// draws its own, as Windows' Mica does: its screen's wallpaper, blurred once, lined up with the
+// window. Only the wallpaper shows through, not the windows behind; that keeps it free per frame.
+async function wallpaperBackdrop() {
+  const win = getCurrentWindow();
+  const root = document.documentElement;
+  const blurred = new Map<string, Promise<string>>(); // by screen; "" when it has no picture
+  const blur = async (x: number, y: number, w: number, h: number) => {
+    try {
+      const img = await createImageBitmap(new Blob([await invoke<ArrayBuffer>("wallpaper", { x, y })]));
+      // An eighth of the screen, blurred: the browser's upscaling smooths it further.
+      const c = document.createElement("canvas");
+      c.width = Math.round(w / 8);
+      c.height = Math.round(h / 8);
+      const g = c.getContext("2d")!;
+      g.filter = "blur(6px) saturate(1.4)";
+      const pad = 12; // drawn past the edges, so the blur doesn't darken them
+      const k = Math.max((c.width + 2 * pad) / img.width, (c.height + 2 * pad) / img.height); // shortcut: Fill only; Fit, Tile and Span place it differently, add them if someone uses them
+      g.drawImage(img, (c.width - img.width * k) / 2, (c.height - img.height * k) / 2, img.width * k, img.height * k);
+      return c.toDataURL("image/jpeg", 0.9);
+    } catch {
+      return ""; // a solid-colour desktop, or a picture the page can't read: Windows' acrylic stays
+    }
+  };
+  const place = async () => {
+    const [m, at] = await Promise.all([currentMonitor(), win.innerPosition()]);
+    if (!m) return;
+    const key = `${m.position.x},${m.position.y},${m.size.width}x${m.size.height}`;
+    if (!blurred.has(key)) blurred.set(key, blur(m.position.x, m.position.y, m.size.width, m.size.height));
+    const url = await blurred.get(key)!;
+    const s = m.scaleFactor;
+    root.classList.toggle("wall", !!url);
+    root.style.setProperty("--wall", url && `url(${url})`);
+    root.style.setProperty("--wall-size", `${m.size.width / s}px ${m.size.height / s}px`);
+    root.style.setProperty("--wall-at", `${(m.position.x - at.x) / s}px ${(m.position.y - at.y) / s}px`);
+  };
+  await place();
+  await win.onMoved(() => void place());
+  await win.onScaleChanged(() => void place());
+}
 
 // The pages in the sidebar. The words after the title are what the search box also matches.
 const PAGES = [
   ["look", "Appearance", ICONS.palette, "look style pill notch bubble space gap top open hover click animation motion move screen monitor slide fade pop material glass frosted translucent see-through transparency opacity frost blur haze black rest time clock dot pet accent color colour white green preview"],
   ["behavior", "Behavior", ICONS.gear, "start windows startup login hide mouse near tuck idle away fullscreen full-screen video youtube browser chrome edge firefox maximized apps click through ctrl screenshots recording sharing"],
+  ["taskbar", "Taskbar", ICONS.taskbar, "taskbar dock mac macos glass dark light acrylic tint contrast opacity frost blur hover glide tile magnify magnification grow icons pills tray clock winglass windows position top bottom side right vertical move hidden alignment left center search auto hide combine badges flashing task view desktop corner displays monitors"],
   ["features", "Features", ICONS.apps, [...FEATURES, ...PRESETS].map((f) => `${f[1]} ${f[2]}`).join(" ") + ` ${Object.values(GROUPS).join(" ")} lyrics lrclib sets presets all`],
   ["tabs", "Tab order", ICONS.tabs, "tabs order now recent focus agents to do todo tools"],
   ["shortcuts", "Shortcuts", ICONS.calculator, "shortcuts buttons beside left right " + Object.values(SHORTCUTS).join(" ")],
@@ -44,6 +94,21 @@ function Row({ label, help, children }: { label: string; help?: React.ReactNode;
         {help && <span className="item-help">{help}</span>}
       </span>
       {children}
+    </div>
+  );
+}
+
+/** Two to four choices side by side, one of them on. */
+function Choice<T extends string | number>(p: { label: string; value: T; options: readonly (readonly [T, string])[]; onChange: (v: T) => void }) {
+  const name = useId();
+  return (
+    <div className="seg" role="radiogroup" aria-label={p.label}>
+      {p.options.map(([v, text]) => (
+        <label key={String(v)} className={p.value === v ? "on" : ""}>
+          <input type="radio" name={name} className="sr" checked={p.value === v} onChange={() => p.onChange(v)} />
+          {text}
+        </label>
+      ))}
     </div>
   );
 }
@@ -103,6 +168,60 @@ function Preview({ style, prefs, pet }: { style: string; prefs: Prefs; pet: bool
       <button className="pv-play" onClick={() => setRun((n) => n + 1)}>
         <Icon d={ICONS.play} size={12} /> Play the move
       </button>
+    </div>
+  );
+}
+
+const APP_COLORS = ["#2f7bf6", "#f5a524", "#22b07d", "#8b5cf6", "#e5484d", "#12a4b8", "#eab308"];
+
+/** The dock as the choices below set it, at its real size, along the bottom of half a picture and
+ *  half a white window. The third icon shows what hovering does. Figures as in tap/tap.cpp. */
+// Light glass has dark text, which a thinner tint over a dark desktop would hide (skin.rs apply).
+const HIDE_HELP = [
+  "It stays on screen, and windows end at its edge",
+  "It stays until a window covers it, then slides in when the mouse reaches its edge of the screen",
+  "It slides in when the mouse reaches its edge of the screen",
+];
+const minTint = (dark: boolean) => (dark ? 30 : 55);
+
+function DockPreview({ bar, size }: { bar: TaskbarStyle; size: number }) {
+  const s = size / 100;
+  const tile = Math.min(24 * s + 10, 38); // the dock's own sums, as in tap.cpp
+  const ph = tile + 8;
+  const a = Math.max(bar.tint, minTint(bar.dark)) / 100;
+  const grow = (i: number) => {
+    const d = Math.abs(i - 2);
+    return bar.glide || d >= 2.5 ? 1 : Math.min(1 + ((bar.magnify / 100) * (Math.cos((Math.PI * d) / 2.5) + 1)) / 2, 1.8 / s);
+  };
+  const vars = {
+    "--glass": bar.dark ? `rgba(30, 30, 34, ${a})` : `rgba(236, 236, 240, ${a})`,
+    "--rim": bar.dark ? "rgba(255, 255, 255, 0.78), rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0.55)" : "#fff, rgba(255, 255, 255, 0.43), rgba(255, 255, 255, 0.82)",
+    "--mark": bar.dark ? "color-mix(in srgb, AccentColor 55%, white)" : "AccentColor", // Windows lightens its accent on dark
+    "--ink": bar.dark ? "#fff" : "rgba(0, 0, 0, 0.9)",
+    "--ph": `${ph}px`,
+    "--icon": `${24 * s}px`,
+    "--btn": `${tile + 10}px`,
+    "--tile": `${tile}px`,
+  } as React.CSSProperties;
+  return (
+    <div className="dock-preview" style={vars} role="img" aria-label="Preview of the dock">
+      <div className={`dp-pill${bar.blur ? " blur" : ""}`}>
+        {APP_COLORS.map((c, i) => (
+          <span key={c} className="dp-btn">
+            {(i === 1 || (bar.glide && i === 2)) && <span className={`dp-tile${i === 1 ? " front" : ""}`} />}
+            <span
+              className="dp-icon"
+              style={{
+                background: c,
+                transformOrigin: bar.glide ? "50% 50%" : "50% 100%",
+                transform: bar.glide && i === 2 ? "rotate(7deg)" : `scale(${grow(i)})`,
+              }}
+            />
+            {i < 4 && <span className={`dp-dot${i === 1 ? " front" : i === 3 ? " two" : ""}`} />}
+          </span>
+        ))}
+      </div>
+      <div className={`dp-pill dp-tray${bar.blur ? " blur" : ""}`}>9:41 AM</div>
     </div>
   );
 }
@@ -196,7 +315,37 @@ export default function Settings() {
     invoke("set_window", args);
   };
 
+  const bar = { ...TASKBAR_DEFAULTS, ...saved.taskbar };
+  const setTaskbar = (patch: Partial<typeof bar>) => {
+    setSaved((s) => ({ ...s, taskbar: { ...bar, ...patch } }));
+    invoke("set_taskbar", patch);
+  };
+  // Icon size lives with the dock (it saves it when its handle is dragged), not in settings.json.
+  const [dockSize, setDockSize] = useState(100);
+
+  // Windows' own taskbar settings, read from and written to Windows (skin.rs).
+  const [win, setWin] = useState<Record<string, number> | null>(null);
+  const dark = bar.auto ? !win?.Light : bar.dark; // the glass showing now
+  const hide = !win?.AutoHide ? 0 : bar.on && bar.smart ? 1 : 2; // smart hide is the dock's, on top of Windows' auto-hide
+  const setWinBar = (name: string, value: number) => {
+    setWin((w) => (w ? { ...w, [name]: value } : w));
+    invoke("set_windows_taskbar", { name, value }).catch(() => invoke<Record<string, number>>("windows_taskbar").then(setWin, () => {}));
+  };
+
   const [page, setPage] = useState<Page>(load);
+  // The dock's handle and Windows' own Settings change these too, and neither tells this window: read
+  // them again each second while the page shows.
+  useEffect(() => {
+    const read = () => {
+      if (document.hidden) return;
+      invoke<number>("dock_size").then(setDockSize, () => {});
+      invoke<Record<string, number>>("windows_taskbar").then(setWin, () => {});
+    };
+    read();
+    if (page !== "taskbar") return;
+    const t = setInterval(read, 1000);
+    return () => clearInterval(t);
+  }, [page]);
   const [query, setQuery] = useState("");
   const [version, setVersion] = useState("");
   // The tray's update item, mirrored: [text, clickable]. null: the Store updates this copy.
@@ -341,6 +490,120 @@ export default function Settings() {
             </div>
           </Row>
         </div>
+      </>
+    ),
+    taskbar: (
+      <>
+        <div className="card">
+          <Switch
+            label="Glass dock taskbar"
+            help="Turns your taskbar into a glass dock, with the tray and clock in their own pill. The normal taskbar comes back when Pulo quits."
+            checked={bar.on}
+            onChange={(on) => setTaskbar({ on })}
+          />
+        </div>
+        {/* Everything below only means something with the dock on: one switch disables it all. */}
+        <fieldset className="deps" disabled={!bar.on}>
+          <legend className="sr">Dock options</legend>
+          <DockPreview bar={{ ...bar, dark }} size={dockSize} />
+          <h3 className="group-title">Look</h3>
+          <div className="card">
+            <Row label="Glass" help={bar.auto ? `Follows the Windows theme, ${dark ? "dark" : "light"} right now` : dark ? "Dark, like a terminal's blurred background" : "Frosted white, like the macOS dock"}>
+              <div className="seg" role="radiogroup" aria-label="Glass">
+                {([["Auto", { auto: true }], ["Dark", { auto: false, dark: true }], ["Light", { auto: false, dark: false }]] as const).map(([name, set]) => {
+                  const on = name === (bar.auto ? "Auto" : bar.dark ? "Dark" : "Light");
+                  return (
+                    <label key={name} className={on ? "on" : ""}>
+                      <input type="radio" name="glass" className="sr" checked={on} onChange={() => setTaskbar(set)} />
+                      {name}
+                    </label>
+                  );
+                })}
+              </div>
+            </Row>
+            <Row label="Tint" help={`${Math.max(bar.tint, minTint(dark))}%. Higher hides more of what's behind, so icons and the clock stand out`}>
+              <input type="range" min={minTint(dark)} max={95} step={5} aria-label="Tint" value={Math.max(bar.tint, minTint(dark))} onChange={(e) => setTaskbar({ tint: Number(e.target.value) })} />
+            </Row>
+            <Row label="Icon size" help={`${dockSize}%. Or point at the dock's right end and drag the line there up or down`}>
+              <input
+                type="range"
+                min={75}
+                max={125}
+                aria-label="Icon size"
+                value={dockSize}
+                onChange={(e) => {
+                  const size = Number(e.target.value);
+                  setDockSize(size);
+                  invoke("set_dock_size", { size });
+                }}
+              />
+            </Row>
+            <Switch
+              label="Blur what's behind"
+              help="Real frosted glass. While it's on, screenshots and screen sharing leave the taskbar out."
+              checked={bar.blur}
+              onChange={(blur) => setTaskbar({ blur })}
+            />
+          </div>
+          <h3 className="group-title">Hover</h3>
+          <div className="card">
+            <Row label="On hover" help={bar.glide ? "A glass tile glides to the icon under the mouse, and the icon tilts" : "Icons grow under the mouse, as on a Mac"}>
+              <div className="seg" role="radiogroup" aria-label="On hover">
+                {([true, false] as const).map((g) => (
+                  <label key={String(g)} className={bar.glide === g ? "on" : ""}>
+                    <input type="radio" name="hover" className="sr" checked={bar.glide === g} onChange={() => setTaskbar({ glide: g })} />
+                    {g ? "Glide" : "Magnify"}
+                  </label>
+                ))}
+              </div>
+            </Row>
+            {!bar.glide && (
+              <Row label="Magnification" help={bar.magnify ? `Icons grow up to ${bar.magnify}% under the mouse` : "Off"}>
+                <input type="range" min={0} max={60} step={5} aria-label="Magnification" value={bar.magnify} onChange={(e) => setTaskbar({ magnify: Number(e.target.value) })} />
+              </Row>
+            )}
+          </div>
+        </fieldset>
+        {win && (
+          <>
+            <h3 className="group-title">Windows taskbar</h3>
+            <div className="card">
+              <Row label="Position" help="The edge of the screen it sits on">
+                <Choice label="Position" value={win.TaskbarLocation} options={[[3, "Bottom"], [1, "Top"], [0, "Left"], [2, "Right"]]} onChange={(v) => setWinBar("TaskbarLocation", v)} />
+              </Row>
+              <Row label="Hide the taskbar" help={win.TaskbarLocation === 3 ? HIDE_HELP[hide] : "Windows can only hide it at the bottom of the screen"}>
+                {win.TaskbarLocation === 3 && <Choice
+                  label="Hide the taskbar"
+                  value={hide}
+                  options={bar.on ? [[0, "Never"], [1, "When covered"], [2, "Always"]] : [[0, "Never"], [2, "Always"]]}
+                  onChange={(v) => {
+                    if (bar.on) setTaskbar({ smart: v === 1 });
+                    if (!!win.AutoHide !== v > 0) setWinBar("AutoHide", +(v > 0)); // Windows takes a second or two over it
+                  }}
+                />}
+              </Row>
+              <Row label="Alignment" help="Where the apps sit along the taskbar">
+                <Choice label="Alignment" value={win.TaskbarAl} options={[[0, "Left"], [1, "Center"]]} onChange={(v) => setWinBar("TaskbarAl", v)} />
+              </Row>
+              <Row label="Search">
+                <Choice
+                  label="Search"
+                  value={win.SearchboxTaskbarMode}
+                  options={[[0, "Hide"], [1, "Icon"], [3, "Icon and label"], [2, "Box"]]}
+                  onChange={(v) => setWinBar("SearchboxTaskbarMode", v)}
+                />
+              </Row>
+              <Row label="Combine buttons" help="Several windows of one app share a button">
+                <Choice label="Combine buttons" value={win.TaskbarGlomLevel} options={[[0, "Always"], [1, "When full"], [2, "Never"]]} onChange={(v) => setWinBar("TaskbarGlomLevel", v)} />
+              </Row>
+              <Switch label="Show on all displays" checked={!!win.MMTaskbarEnabled} onChange={(on) => setWinBar("MMTaskbarEnabled", +on)} />
+              <Switch label="Task view button" checked={!!win.ShowTaskViewButton} onChange={(on) => setWinBar("ShowTaskViewButton", +on)} />
+              <Switch label="Badges on apps" help="Counts, such as unread messages" checked={!!win.TaskbarBadges} onChange={(on) => setWinBar("TaskbarBadges", +on)} />
+              <Switch label="Flashing on apps" help="An app that needs you flashes its button" checked={!!win.TaskbarFlashing} onChange={(on) => setWinBar("TaskbarFlashing", +on)} />
+              <Switch label="Far corner shows the desktop" checked={!!win.TaskbarSd} onChange={(on) => setWinBar("TaskbarSd", +on)} />
+            </div>
+          </>
+        )}
       </>
     ),
     behavior: (

@@ -38,6 +38,20 @@ It stays out of the way and grows only as far as you ask.
 
 Built with [Tauri 2](https://tauri.app) (Rust) and React. It's light: no looping animations, and background work runs only for the features you turn on.
 
+## A dock at the bottom
+
+Pulo can also turn the Windows 11 taskbar into a floating glass dock. It's still your real taskbar, with your pins, tray and clock, and the normal look comes back when you turn the dock off or quit Pulo.
+
+| Dark glass | Light glass |
+|---|---|
+| <img src=".github/readme/dock-dark.png" alt="The taskbar as a dark glass dock: a rounded pill of app icons, dots under the open apps and a blue bar under the one in front"> | <img src=".github/readme/dock-light.png" alt="The same dock in light glass"> |
+
+- **Hides when it needs to:** it can stay on screen until a window covers it, then slide away. Move the mouse to the bottom edge to bring it back.
+- **Hover:** a glass tile glides between icons, or the icons grow as on a Mac.
+- **Yours to adjust:** dark or light glass (or follow Windows), tint, icon size, and any edge of the screen.
+
+It's off until you turn it on in **Settings → Taskbar**. It needs Windows 11 and the version from [Releases](https://github.com/PatriusCastro/Pulo/releases); the Microsoft Store version doesn't include it yet. While its blur is on, screenshots and screen sharing leave the taskbar out.
+
 ## Features
 
 | | |
@@ -53,6 +67,7 @@ Built with [Tauri 2](https://tauri.app) (Rust) and React. It's light: no looping
 | **AI agents** | Follows [Claude Code](https://claude.com/claude-code) and Codex sessions and tells you when a long task finishes. |
 | **Quick tools** | Wi-Fi, Bluetooth, dark mode, mic mute, keep awake, lock, Recycle Bin, system stats, and a light while an app uses your camera or mic. |
 | **Shortcuts** | Up to 5 buttons on each side of the open island (Calculator, Screenshot, Task Manager, …). |
+| **Glass dock** | Turns the Windows 11 taskbar into a floating glass dock that can hide when a window covers it. Off until you turn it on. |
 | **Looks** | A pill, a notch or a bubble, in Black, Glass or Frosted, with a white or green accent. |
 | **Pet** | A little sprout that naps when you're away. |
 
@@ -64,7 +79,7 @@ Get Pulo from the [Microsoft Store](https://apps.microsoft.com/detail/9NZ1DMRRK0
 
 Or download the installer from [Releases](https://github.com/PatriusCastro/Pulo/releases) and run it. That version checks for new versions itself, and the tray menu offers to install one when it's out. You can also [build it from source](#build-from-source).
 
-Requirements: Windows 10 (version 2004 or newer) or Windows 11, with WebView2, which Windows 11 already includes.
+Requirements: Windows 10 (version 2004 or newer) or Windows 11, with WebView2, which Windows 11 already includes. The dock needs Windows 11.
 
 ## Privacy
 
@@ -74,7 +89,7 @@ Pulo runs on your PC. It contacts the internet only for:
 - **Calendar:** fetches the iCal link you paste, every 10 minutes.
 - **Updates:** checks GitHub releases for a new version.
 
-Settings are saved in `%APPDATA%\com.pulo.dev\settings.json`. The AI agents feature only reads local Claude Code logs in `%USERPROFILE%\.claude\projects`, and nothing from them leaves your PC.
+Settings are saved in `%APPDATA%\com.pulo.dev\settings.json`. The AI agents feature only reads local Claude Code logs in `%USERPROFILE%\.claude\projects`, and nothing from them leaves your PC. The dock's blur reads the part of the screen behind the taskbar as it draws; that picture is never saved or sent.
 
 ## Build from source
 

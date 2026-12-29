@@ -1,5 +1,6 @@
 mod agents;
 mod clip;
+mod skin;
 mod shots;
 mod devices;
 mod eq;
@@ -544,6 +545,8 @@ struct Settings {
     hide_maximized: bool, // hidden while the window in front is maximized on its screen
     #[serde(default)]
     hide_apps: Vec<HiddenApp>, // hidden while one of these is in front
+    #[serde(default)]
+    taskbar: skin::Style, // the Windows taskbar restyled as a glass dock (skin.rs)
 }
 
 // ---------- click-through and screenshots ----------
@@ -687,6 +690,7 @@ fn save_settings(app: &AppHandle, s: &Settings) -> Result<(), String> {
     *OFF.lock().unwrap() = s.off.clone();
     start_watchers();
     apply_window_settings(app, s);
+    skin::apply(app, &s.taskbar);
     use tauri::Emitter;
     let _ = app.emit("settings", s.clone());
     Ok(())
@@ -728,6 +732,72 @@ fn set_window(
     s.click_through = click_through.unwrap_or(s.click_through);
     s.show_in_screenshots = show_in_screenshots.unwrap_or(s.show_in_screenshots);
     save_settings(&app, &s)
+}
+
+/// Save the taskbar style (skin.rs).
+#[tauri::command]
+fn set_taskbar(app: AppHandle, on: Option<bool>, magnify: Option<u32>, blur: Option<bool>, glide: Option<bool>, auto: Option<bool>, dark: Option<bool>, smart: Option<bool>, tint: Option<u32>) -> Result<(), String> {
+    let mut s = load_settings(&app);
+    s.taskbar.on = on.unwrap_or(s.taskbar.on);
+    s.taskbar.magnify = magnify.unwrap_or(s.taskbar.magnify).min(60);
+    s.taskbar.blur = blur.unwrap_or(s.taskbar.blur);
+    s.taskbar.glide = glide.unwrap_or(s.taskbar.glide);
+    s.taskbar.auto = auto.unwrap_or(s.taskbar.auto);
+    s.taskbar.dark = dark.unwrap_or(s.taskbar.dark);
+    s.taskbar.smart = smart.unwrap_or(s.taskbar.smart);
+    s.taskbar.tint = tint.unwrap_or(s.taskbar.tint).clamp(30, 95);
+    save_settings(&app, &s)
+}
+
+/// The dock's icon size, % (skin.rs): also set by dragging the dock's handle.
+#[tauri::command]
+fn dock_size() -> u32 {
+    skin::size()
+}
+
+#[tauri::command]
+fn set_dock_size(size: u32) {
+    skin::set_size(size)
+}
+
+/// Windows' own taskbar settings (skin.rs), so the Taskbar page can show them beside the dock's.
+#[tauri::command]
+fn windows_taskbar() -> std::collections::HashMap<String, u32> {
+    skin::windows_bar()
+}
+
+/// The picture file of the wallpaper on the screen holding (x, y), physical px. Settings blurs it
+/// into its own background, as Windows' Mica does, so it looks right when Windows' blur is off.
+#[tauri::command]
+async fn wallpaper(x: i32, y: i32) -> Result<tauri::ipc::Response, String> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED};
+    use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
+    let path = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
+        let mut found = None;
+        for i in 0..dw.GetMonitorDevicePathCount().map_err(|e| e.to_string())? {
+            let Ok(id) = dw.GetMonitorDevicePathAt(i) else { continue };
+            let here = dw.GetMonitorRECT(PCWSTR(id.0)).is_ok_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+            if here {
+                if let Ok(p) = dw.GetWallpaper(PCWSTR(id.0)) {
+                    found = p.to_string().ok();
+                    CoTaskMemFree(Some(p.0 as _));
+                }
+            }
+            CoTaskMemFree(Some(id.0 as _));
+            if here {
+                break;
+            }
+        }
+        found.filter(|p| !p.is_empty()).ok_or("no picture wallpaper on that screen")?
+    };
+    std::fs::read(path).map(tauri::ipc::Response::new).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_windows_taskbar(name: String, value: u32) -> Result<(), String> { // async: its broadcast can take a second, off the UI thread
+    skin::set_windows_bar(&name, value)
 }
 
 /// Save the feature switches and/or the island preferences.
@@ -809,13 +879,18 @@ fn open_window(app: &AppHandle, label: &'static str, title: &'static str, (w, h)
     // Built off the event-loop thread: creating a webview inside a menu callback can deadlock.
     let app = app.clone();
     thread::spawn(move || {
-        if let Ok(win) = WebviewWindowBuilder::new(&app, label, WebviewUrl::App(format!("index.html#{label}").into()))
+        let mut b = WebviewWindowBuilder::new(&app, label, WebviewUrl::App(format!("index.html#{label}").into()))
             .title(title)
             .inner_size(w, h)
             .resizable(resizable)
-            .center()
-            .build()
-        {
+            .center();
+        if label == "settings" {
+            // Windows' acrylic behind the page, which leaves its background clear (settings.css,
+            // html.backdrop). The page covers it with its own blurred wallpaper when it can, as
+            // Windows can turn acrylic off for every app; the acrylic shows for solid-colour desktops.
+            b = b.transparent(true).effects(tauri::window::EffectsBuilder::new().effect(tauri::window::Effect::Acrylic).build());
+        }
+        if let Ok(win) = b.build() {
             to_front(&win);
         }
     });
@@ -1084,6 +1159,7 @@ pub fn run() {
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir.join("panic.log")) {
             let _ = f.write_all(line.as_bytes());
         }
+        skin::off(); // release builds abort next: give the taskbar its own look back
     }));
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1153,7 +1229,13 @@ pub fn run() {
             picker::colors,
             autostart_enabled,
             set_autostart,
-            set_window
+            set_window,
+            set_taskbar,
+            dock_size,
+            set_dock_size,
+            windows_taskbar,
+            set_windows_taskbar,
+            wallpaper
         ])
         .setup(|app| {
             let _ = sys::APP.set(app.handle().clone());
@@ -1211,6 +1293,7 @@ pub fn run() {
             sys::request_notification_access(); // UI thread: required for the consent prompt
             *OFF.lock().unwrap() = load_settings(app.handle()).off;
             start_watchers();
+            skin::apply(app.handle(), &load_settings(app.handle()).taskbar);
 
             // Calendar refresh every 10 minutes.
             let handle = app.handle().clone();
@@ -1300,6 +1383,7 @@ pub fn run() {
                         tools::hold_awake(want);
                     }
                     hw::tick_power_timer();
+                    skin::tick();
                     if sys::user_away() != away {
                         away = !away;
                         use tauri::Emitter;
@@ -1310,8 +1394,13 @@ pub fn run() {
             });
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Pulo");
+        .build(tauri::generate_context!())
+        .expect("error while running Pulo")
+        .run(|_, e| {
+            if let tauri::RunEvent::Exit = e {
+                skin::off(); // the taskbar gets its own look back when Pulo quits
+            }
+        });
 }
 
 #[cfg(test)]

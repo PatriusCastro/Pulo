@@ -1,0 +1,4 @@
+LIBRARY pulo_tap
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

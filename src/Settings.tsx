@@ -362,9 +362,12 @@ export default function Settings() {
       localStorage.setItem("settings-page", p);
     } catch {}
   };
+  // Not in the Store version: Windows gives a packaged app its own copy of the registry, so nothing
+  // on the Taskbar page would reach Explorer, and the package has no dock DLL (scripts/msix.ps1).
+  const here = update === null ? PAGES.filter((p) => p[0] !== "taskbar") : PAGES;
   // Searching narrows the sidebar to the pages that mention it, and shows the first of them.
   const q = query.trim().toLowerCase();
-  const found = q ? PAGES.filter(([, title, , words]) => `${title} ${words}`.toLowerCase().includes(q)) : PAGES;
+  const found = q ? here.filter(([, title, , words]) => `${title} ${words}`.toLowerCase().includes(q)) : here;
   const shown = found.some((p) => p[0] === page) ? page : found[0]?.[0];
   const title = PAGES.find((p) => p[0] === shown)?.[1];
 

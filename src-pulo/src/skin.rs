@@ -41,12 +41,12 @@ pub struct Style {
     pub auto: bool,   // glass: dark or light with Windows' own taskbar theme; false: `dark` says which
     pub dark: bool,   // glass: dark, as a terminal's acrylic; false: frosted white
     pub smart: bool,  // with Windows' auto-hide on: stay until a window covers the dock
-    pub tint: u32,    // % the glass's colour covers what is behind, 30-95 (light: from 55)
+    pub tint: u32,    // % the glass's colour covers what is behind, 0-95 (light: from 55)
 }
 
 impl Default for Style {
     fn default() -> Self {
-        Self { on: false, magnify: 35, blur: true, glide: true, auto: false, dark: true, smart: false, tint: 75 }
+        Self { on: false, magnify: 35, blur: true, glide: true, auto: false, dark: true, smart: false, tint: 15 }
     }
 }
 
@@ -81,7 +81,7 @@ pub fn apply(app: &AppHandle, s: &Style) {
 
 fn show(s: &Style) {
     let dark = s.dark_now();
-    write(s.on, s.magnify.min(60), s.blur, s.glide, dark, s.smart, s.tint.clamp(if dark { 30 } else { 55 }, 95)); // light glass has dark text, which a thinner tint over a dark desktop would hide
+    write(s.on, s.magnify.min(60), s.blur, s.glide, dark, s.smart, s.tint.clamp(if dark { 0 } else { 55 }, 95)); // light glass has dark text, which a thinner tint over a dark desktop would hide
     *SHOWN.lock().unwrap() = Some((s.clone(), dark));
 }
 

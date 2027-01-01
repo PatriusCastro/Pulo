@@ -745,7 +745,7 @@ fn set_taskbar(app: AppHandle, on: Option<bool>, magnify: Option<u32>, blur: Opt
     s.taskbar.auto = auto.unwrap_or(s.taskbar.auto);
     s.taskbar.dark = dark.unwrap_or(s.taskbar.dark);
     s.taskbar.smart = smart.unwrap_or(s.taskbar.smart);
-    s.taskbar.tint = tint.unwrap_or(s.taskbar.tint).clamp(30, 95);
+    s.taskbar.tint = tint.unwrap_or(s.taskbar.tint).min(95);
     save_settings(&app, &s)
 }
 

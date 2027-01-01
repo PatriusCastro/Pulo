@@ -7,6 +7,7 @@ fn main() {
 /// MSVC, found the way cc finds it, so it works wherever Visual Studio is installed.
 fn build_tap() {
     println!("cargo:rerun-if-changed=tap/tap.cpp");
+    println!("cargo:rerun-if-changed=tap/liquid.h");
     println!("cargo:rerun-if-changed=tap/tap.def");
     std::fs::create_dir_all("tap/out").unwrap();
     let target = std::env::var("TARGET").unwrap();

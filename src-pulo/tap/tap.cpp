@@ -3,7 +3,7 @@
 // taskbar's thread; the hook asks XAML's diagnostics (InitializeXamlDiagnosticsEx) to load it again
 // as a "TAP", which hands us the live visual tree.
 //
-// The look: the taskbar's own fill is hidden, and glass pills (the blurred desktop, a sheen and a
+// The look: the taskbar's own fill is hidden, and glass pills (the desktop seen through liquid glass, a sheen and a
 // rim) sit behind the app buttons and behind the tray. Icons grow under the mouse, like a dock.
 // Settings come from HKCU\Software\Pulo\Taskbar, read again on WM_TAP_APPLY.
 //
@@ -51,6 +51,7 @@
 #include <share.h>
 #include <thread>
 #include <vector>
+#include "liquid.h"
 
 using namespace winrt;
 namespace wf = winrt::Windows::Foundation;
@@ -95,7 +96,7 @@ static std::atomic<bool> g_blur{true};  // the desktop behind, blurred (hides th
 static std::atomic<bool> g_glide{true};  // hover: a tile glides from icon to icon; off: icons magnify
 static std::atomic<bool> g_dark{true};   // glass: dark, as a terminal's acrylic; off: frosted white
 static std::atomic<bool> g_smart{false};  // with Windows' auto-hide on: stay until a window covers the dock
-static std::atomic<int> g_tint{75};      // % the glass's colour covers what is behind
+static std::atomic<int> g_tint{15};      // % the glass's colour covers what is behind
 constexpr int SIZE_MAX_PCT = 125;  // above it there is no room for the marks and INSET in a 48 DIP bar
 static std::atomic<int> g_size{100};     // % of Windows' icon size; set by dragging the handle, saved by us
 static std::atomic<int> g_edge{3};      // the screen edge the taskbar is on: 0 left, 1 top, 2 right, 3 bottom
@@ -137,7 +138,7 @@ static void read_settings() {
     g_glide = reg(L"Glide", 1) != 0;
     g_dark = reg(L"Dark", 1) != 0;
     g_smart = reg(L"Smart", 0) != 0;
-    g_tint = (int)std::clamp(reg(L"Tint", 75), 30ul, 95ul);
+    g_tint = (int)std::clamp(reg(L"Tint", 15), g_blur ? 0ul : 30ul, 95ul);  // with nothing blurring what is behind, text needs some
     g_size = (int)std::clamp(reg(L"Size", 100), 75ul, (unsigned long)SIZE_MAX_PCT);
 }
 
@@ -190,14 +191,16 @@ struct Pill {
 
     // Dark: smoky grey, so what is behind still shows. Light: frosted white, as the macOS dock.
     // cover: % the colour covers what is behind; more is more contrast for the icons and the clock.
-    void shade(bool dark, int cover) {
+    // lit: the glass drawing lights the edge itself (liquid.h), in the colours behind it. A hairline stays, for when the pill resizes ahead of it.
+    void shade(bool dark, int cover, bool lit) {
+        bool faint = dark && lit;
         auto a = (uint8_t)(cover * 255 / 100);
         tintBrush.Color(dark ? winrt::Windows::UI::Color{a, 30, 30, 34} : winrt::Windows::UI::Color{a, 236, 236, 240});
         sheenTop.Color({14, 255, 255, 255});
         // Light catches the top left corner and leaves by the bottom right, as on the edge of real glass.
-        rimTop.Color({(uint8_t)(dark ? 200 : 255), 255, 255, 255});
-        rimMid.Color({(uint8_t)(dark ? 34 : 110), 255, 255, 255});
-        rimBottom.Color({(uint8_t)(dark ? 140 : 210), 255, 255, 255});
+        rimTop.Color({(uint8_t)(faint ? 20 : dark ? 200 : 255), 255, 255, 255});
+        rimMid.Color({(uint8_t)(faint ? 20 : dark ? 34 : 110), 255, 255, 255});
+        rimBottom.Color({(uint8_t)(faint ? 20 : dark ? 140 : 210), 255, 255, 255});
         // Dark tint stops short of the edge: what is behind colours the outline, which over the tint was only grey.
         // Light tint goes all the way, or the desktop would draw a dark line inside a white edge.
         tint.Clip(dark ? short_of_rim : nullptr);
@@ -315,18 +318,20 @@ struct Pill {
 //
 // The taskbar window is kept out of screen capture, so desktop duplication of its screen shows
 // what is behind it. A thread reads that strip back (only when it changed, at most 10 times a
-// second), blurs it once with Direct2D on the GPU DWM composes on into a smaller composition surface, and the pills
-// show that surface. Blurring at capture, not per frame, keeps hover animations cheap on the GPU.
+// second) and draws it once as liquid glass (liquid.h) with Direct2D, on the GPU DWM composes on, into a
+// composition surface, and the pills show that surface. Drawing at capture, not per frame, keeps hover animations cheap.
 
-constexpr float BLUR_SIGMA = 18;  // in capture pixels: shapes behind still read, as through frosted glass
-constexpr float SATURATION = 1.6f;  // blurring greys colours out; the macOS dock boosts them back
 constexpr ULONGLONG QUIET_MS = 400;  // the glass then lags what is behind by at most this
 constexpr DWORD MIN_FRAME_MS = 100;  // 10 updates a second: plenty for a heavy blur; busy screens behind redrew it 13 times a second
-constexpr UINT SHRINK = 2;  // the surface is this many times smaller; 4 showed blocky gradients
 
 struct Glass {
     RECT strip{};  // the taskbar window, screen pixels
     wuc::CompositionBrush brush{nullptr};
+    float scale = 1;
+    std::mutex lock;
+    std::vector<Lens> lenses;  // where the pills are, guarded by lock: the glass bends at their edges
+    bool dark = true;          // guarded by lock
+    std::atomic<bool> moved{false};  // lenses or dark changed: draw again
     std::atomic<bool> quit{false};  // its thread then ends by itself: a draw can take seconds, and the taskbar must not wait for it
 };
 
@@ -398,17 +403,52 @@ static void copy_loop(std::shared_ptr<Glass> g, com_ptr<ID3D11Device> dev, com_p
         com_ptr<IDXGIOutputDuplication> dup;
         std::vector<BYTE> meta, prev, cur;
         com_ptr<ID3D11Texture2D> staging;  // the strip read back, to tell real changes from our own redraws
-        com_ptr<ID2D1Bitmap1> bitmap;
-        com_ptr<ID2D1Effect> blur, vivid;
-        com_ptr<ID2D1DeviceContext> mine;  // ours, for the blur; the surface's only gets the result
-        com_ptr<ID2D1Bitmap1> done;        // the blurred strip, at the surface's size
+        std::unique_ptr<Liquid> liquid;
+        com_ptr<ID2D1DeviceContext> mine;  // ours, for the effects; the surface's only gets the result
+        com_ptr<ID2D1Bitmap1> done;        // the finished strip, at the surface's size
         auto size = surface.Size();
         UINT sw = (UINT)size.Width, sh = (UINT)size.Height;
         D3D11_TEXTURE2D_DESC sd{box.right - box.left, box.bottom - box.top, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
         ULONGLONG last = 0;
         bool first = true, stale = false;
         ULONGLONG quietUntil = 0;  // after a check that found no change, the next waits till then
+        auto draw = [&] {
+            if (prev.size() != (size_t)sd.Width * sd.Height * 4) return;  // prev: the strip last read back
+            ULONGLONG t1 = GetTickCount64();
+            // Drawn on our own context first: inside the surface's BeginDraw, the blur took 100-200 ms in
+            // Explorer and the taskbar waited out every one of them (a copy of these steps outside
+            // Explorer froze nothing). Inside it, only a copy.
+            if (!mine && !failed(L"context", d2->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mine.put()))) return;
+            if (!done && !failed(L"target", mine->CreateBitmap(D2D1::SizeU(sw, sh), nullptr, 0,
+                    D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), done.put()))) return;
+            if (!liquid) {
+                auto made = std::make_unique<Liquid>();
+                if (!failed(L"effects", made->make(mine.get(), sd.Width, sd.Height, g->scale))) return;
+                liquid = std::move(made);
+                g->moved = true;
+            }
+            std::vector<Lens> lenses;
+            bool dark, shape = g->moved.exchange(false);
+            {
+                std::lock_guard l(g->lock);
+                lenses = g->lenses, dark = g->dark;
+            }
+            if (shape) failed(L"lenses", liquid->shape(sd.Width, sd.Height, lenses, g->scale));
+            // Uploaded from the read-back copy: the capture may be on another GPU than the drawing.
+            failed(L"effects EndDraw", liquid->draw(mine.get(), done.get(), prev.data(), sd.Width, dark));
+            com_ptr<ID2D1DeviceContext> dc;
+            POINT at{};
+            HRESULT hb = interop->BeginDraw(nullptr, __uuidof(ID2D1DeviceContext), dc.put_void(), &at);
+            if (!failed(L"BeginDraw", hb)) return;
+            dc->SetDpi(96, 96);
+            dc->SetTransform(D2D1::Matrix3x2F::Identity());
+            dc->DrawBitmap(done.get(), D2D1::RectF((float)at.x, (float)at.y, (float)(at.x + sw), (float)(at.y + sh)), 1, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+            failed(L"EndDraw", interop->EndDraw());
+            // A draw on the external screen once took 12 s and it is not known why: keep a trace.
+            if (static std::atomic<int> told; GetTickCount64() - t1 > 1000 && told++ < 20) log(L"slow glass draw: %llu ms at %ld,%ld\n", GetTickCount64() - t1, g->strip.left, g->strip.top);
+        };
         while (!g->quit) {
+            if (g->moved) draw();
             if (!dup && FAILED(out->DuplicateOutput(dev.get(), dup.put()))) {
                 for (int i = 0; i < 5 && !g->quit; i++) Sleep(50);  // the thread before this one may still hold it: try again soon
                 continue;
@@ -458,53 +498,7 @@ static void copy_loop(std::shared_ptr<Glass> g, com_ptr<ID3D11Device> dev, com_p
                         quietUntil = changed ? 0 : GetTickCount64() + QUIET_MS;
                     }
                 }
-                if (tex && changed && prev.size() == (size_t)sd.Width * sd.Height * 4) {  // prev: the strip just read back
-                    {
-                        ULONGLONG t1 = GetTickCount64();
-                        // Blurred on our own context first: drawn inside the surface's BeginDraw, the blur
-                        // took 100-200 ms in Explorer and the taskbar waited out every one of them (a
-                        // copy of these steps outside Explorer froze nothing). Inside it, only a copy.
-                        if (!mine) failed(L"context", d2->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mine.put()));
-                        if (mine && !done)
-                            failed(L"target", mine->CreateBitmap(D2D1::SizeU(sw, sh), nullptr, 0,
-                                D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), done.put()));
-                        // Uploaded from the read-back copy: the capture may be on another GPU than the drawing.
-                        if (mine && !bitmap)
-                            failed(L"bitmap", mine->CreateBitmap(D2D1::SizeU(sd.Width, sd.Height), nullptr, 0,
-                                D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)), bitmap.put()));
-                        if (bitmap) failed(L"upload", bitmap->CopyFromMemory(nullptr, prev.data(), sd.Width * 4));
-                        if (mine && !blur && failed(L"effect", mine->CreateEffect(CLSID_D2D1GaussianBlur, blur.put()))) {
-                            blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, BLUR_SIGMA);
-                            blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);  // no dark fringe at the edges
-                        }
-                        if (blur && !vivid && failed(L"saturation", mine->CreateEffect(CLSID_D2D1Saturation, vivid.put()))) {
-                            vivid->SetValue(D2D1_SATURATION_PROP_SATURATION, SATURATION);
-                            vivid->SetInputEffect(0, blur.get());
-                        }
-                        if (done && bitmap && vivid) {
-                            mine->SetTarget(done.get());
-                            mine->SetDpi(96, 96);  // pixels, like the capture
-                            mine->BeginDraw();
-                            mine->Clear(D2D1::ColorF(0, 0, 0));
-                            mine->SetTransform(D2D1::Matrix3x2F::Scale(1.f / SHRINK, 1.f / SHRINK));
-                            blur->SetInput(0, bitmap.get());
-                            mine->DrawImage(vivid.get(), D2D1_INTERPOLATION_MODE_LINEAR);
-                            failed(L"blur EndDraw", mine->EndDraw());
-                            mine->SetTarget(nullptr);
-                            com_ptr<ID2D1DeviceContext> dc;
-                            POINT at{};
-                            HRESULT hb = interop->BeginDraw(nullptr, __uuidof(ID2D1DeviceContext), dc.put_void(), &at);
-                            if (failed(L"BeginDraw", hb)) {
-                                dc->SetDpi(96, 96);
-                                dc->SetTransform(D2D1::Matrix3x2F::Identity());
-                                dc->DrawBitmap(done.get(), D2D1::RectF((float)at.x, (float)at.y, (float)(at.x + sw), (float)(at.y + sh)), 1, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
-                                failed(L"EndDraw", interop->EndDraw());
-                                // A draw on the external screen once took 12 s and it is not known why: keep a trace.
-                                if (static std::atomic<int> told; GetTickCount64() - t1 > 1000 && told++ < 20) log(L"slow glass draw: %llu ms at %ld,%ld\n", GetTickCount64() - t1, g->strip.left, g->strip.top);
-                            }
-                        }
-                    }
-                }
+                if (tex && changed) draw();
             }
             dup->ReleaseFrame();
             ULONGLONG now = GetTickCount64();
@@ -563,9 +557,10 @@ static com_ptr<ID2D1Device> devices_for(IDXGIAdapter1* adapter, com_ptr<ID3D11De
     return d2;
 }
 
-static std::shared_ptr<Glass> make_glass(HWND bar, const wuc::Compositor& c) {
+static std::shared_ptr<Glass> make_glass(HWND bar, const wuc::Compositor& c, float scale) {
     auto g = std::make_shared<Glass>();
     shown_rect(bar, &g->strip);
+    g->scale = scale;
     com_ptr<IDXGIAdapter1> adapter;
     auto out = output_for(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), adapter);
     if (!out) return nullptr;
@@ -580,10 +575,10 @@ static std::shared_ptr<Glass> make_glass(HWND bar, const wuc::Compositor& c) {
     wuc::CompositionGraphicsDevice gd{nullptr};
     check_hresult(c.as<ABI::Windows::UI::Composition::ICompositorInterop>()->CreateGraphicsDevice(
         d2.get(), reinterpret_cast<ABI::Windows::UI::Composition::ICompositionGraphicsDevice**>(put_abi(gd))));
-    auto surface = gd.CreateDrawingSurface({std::ceil((g->strip.right - g->strip.left) / (float)SHRINK), std::ceil((g->strip.bottom - g->strip.top) / (float)SHRINK)},
+    auto surface = gd.CreateDrawingSurface({(float)(g->strip.right - g->strip.left), (float)(g->strip.bottom - g->strip.top)},
                                            Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, Windows::Graphics::DirectX::DirectXAlphaMode::Premultiplied);
     auto brush = c.CreateSurfaceBrush(surface);
-    brush.Stretch(wuc::CompositionStretch::Fill);  // back up to the strip's size
+    brush.Stretch(wuc::CompositionStretch::Fill);  // the strip's pixels over its DIP size
     g->brush = brush;
     std::thread(copy_loop, g, cap, capD2, d2, out, surface).detach();  // the DLL is pinned, so its code stays
     return g;
@@ -655,7 +650,7 @@ struct Frame : std::enable_shared_from_this<Frame> {
     Windows::System::DispatcherQueueTimer settle{nullptr};  // narrows the click region once a shrink has played
     Windows::System::DispatcherQueueTimer watch{nullptr};   // once a second while styled: Explorer replaces the click region
     int mode = -1;                // g_glide when last applied
-    int dark = -1;                // g_dark and g_tint when last applied
+    int dark = -1;                // g_blur, g_dark and g_tint when last applied
     int atEdge = -1;              // g_edge when last applied
     Windows::System::DispatcherQueueTimer late{nullptr};  // looks again once layout has been quiet: Windows slides its buttons without one
     ULONGLONG laid = 0;           // when layout last ran
@@ -1521,9 +1516,9 @@ static void apply(Frame& f) {
     if (!host) return;
     auto s = fe.TransformToVisual(host).TransformPoint({0, 0});
     f.shift = side ? s.Y : s.X;
-    if (int shade = g_dark * 1000 + g_tint; f.dark != shade) {
-        f.tasks->shade(g_dark, g_tint);
-        f.trayPill->shade(g_dark, g_tint);
+    if (int shade = g_blur * 10000 + g_dark * 1000 + g_tint; f.dark != shade) {
+        f.tasks->shade(g_dark, g_tint, g_blur);
+        f.trayPill->shade(g_dark, g_tint, g_blur);
         f.tileFill.Color({(uint8_t)(g_dark ? 56 : 140), 255, 255, 255});
         if (auto line = f.line.get()) line.Fill(wux::Media::SolidColorBrush(g_dark ? winrt::Windows::UI::Color{110, 255, 255, 255} : winrt::Windows::UI::Color{110, 0, 0, 0}));
         f.dark = shade;
@@ -1593,16 +1588,24 @@ static void apply(Frame& f) {
         f.trayPill->backdrop(nullptr, {}, {});
     }
     exclude(f, want);
+    float scale = (float)fe.XamlRoot().RasterizationScale();
     if (want && !f.glass) {
-        f.glass = make_glass(f.bar, f.root.Compositor());
+        f.glass = make_glass(f.bar, f.root.Compositor(), scale);
         log(L"glass %s\n", f.glass ? L"on" : L"unavailable");
     }
     if (f.glass) {
-        float scale = (float)fe.XamlRoot().RasterizationScale();
         auto o = host.TransformToVisual(nullptr).TransformPoint({0, 0});
         wfn::float2 strip{(wr.right - wr.left) / scale, (wr.bottom - wr.top) / scale};
         f.tasks->backdrop(f.glass->brush, {o.X, o.Y}, strip);
         f.trayPill->backdrop(f.glass->brush, {o.X, o.Y}, strip);
+        std::vector<Lens> lenses;
+        for (auto& p : {f.tasks->at, f.trayPill->at})
+            if (p.Width > 0) lenses.push_back({(o.X + p.X) * scale, (o.Y + p.Y) * scale, p.Width * scale, p.Height * scale, min(p.Width, p.Height) * RADIUS * scale});
+        std::lock_guard l(f.glass->lock);
+        if (f.glass->lenses != lenses || f.glass->dark != g_dark) {
+            f.glass->lenses = std::move(lenses), f.glass->dark = g_dark;
+            f.glass->moved = true;
+        }
     }
 }
 

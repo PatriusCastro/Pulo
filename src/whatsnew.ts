@@ -3,6 +3,14 @@
 
 export const NOTES: [version: string, items: string[]][] = [
   [
+    "0.1.11",
+    [
+      "Liquid glass for the dock: smoother colour, and a soft lit edge that takes on what's behind it",
+      "The dock shows in screenshots and screen sharing, if you have one screen",
+      "The dock keeps trying to start on a slow PC, and Settings > Taskbar says why if it can't",
+    ],
+  ],
+  [
     "0.1.10",
     [
       "Glass dock: turn the Windows 11 taskbar into a floating glass dock (Settings > Taskbar; not in the Microsoft Store version)",

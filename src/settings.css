@@ -893,7 +893,7 @@ input[type="url"] {
 }
 .dp-pill.blur {
   /* prepon-ignore glassmorphism: it shows the dock's real blur, in a desktop window */
-  backdrop-filter: blur(13px);
+  backdrop-filter: blur(7px) saturate(1.4) brightness(var(--dim));
 }
 .dp-tray {
   left: auto;

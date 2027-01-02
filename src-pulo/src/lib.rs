@@ -1,4 +1,5 @@
 mod agents;
+mod behind;
 mod clip;
 mod skin;
 mod shots;
@@ -745,7 +746,7 @@ fn set_taskbar(app: AppHandle, on: Option<bool>, magnify: Option<u32>, blur: Opt
     s.taskbar.auto = auto.unwrap_or(s.taskbar.auto);
     s.taskbar.dark = dark.unwrap_or(s.taskbar.dark);
     s.taskbar.smart = smart.unwrap_or(s.taskbar.smart);
-    s.taskbar.tint = tint.unwrap_or(s.taskbar.tint).clamp(30, 95);
+    s.taskbar.tint = tint.unwrap_or(s.taskbar.tint).min(95);
     save_settings(&app, &s)
 }
 
@@ -758,6 +759,12 @@ fn dock_size() -> u32 {
 #[tauri::command]
 fn set_dock_size(size: u32) {
     skin::set_size(size)
+}
+
+/// Why the dock did not start, if it did not (skin.rs).
+#[tauri::command]
+fn dock_problem() -> Option<String> {
+    skin::problem()
 }
 
 /// Windows' own taskbar settings (skin.rs), so the Taskbar page can show them beside the dock's.
@@ -1233,6 +1240,7 @@ pub fn run() {
             set_taskbar,
             dock_size,
             set_dock_size,
+            dock_problem,
             windows_taskbar,
             set_windows_taskbar,
             wallpaper

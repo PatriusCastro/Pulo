@@ -182,20 +182,21 @@ const HIDE_HELP = [
   "It stays until a window covers it, then slides in when the mouse reaches its edge of the screen",
   "It slides in when the mouse reaches its edge of the screen",
 ];
-const minTint = (dark: boolean) => (dark ? 30 : 55);
+const minTint = (dark: boolean, blur: boolean) => (dark ? (blur ? 0 : 30) : 55);
 
 function DockPreview({ bar, size }: { bar: TaskbarStyle; size: number }) {
   const s = size / 100;
   const tile = Math.min(24 * s + 10, 38); // the dock's own sums, as in tap.cpp
   const ph = tile + 8;
-  const a = Math.max(bar.tint, minTint(bar.dark)) / 100;
+  const a = Math.max(bar.tint, minTint(bar.dark, bar.blur)) / 100;
   const grow = (i: number) => {
     const d = Math.abs(i - 2);
     return bar.glide || d >= 2.5 ? 1 : Math.min(1 + ((bar.magnify / 100) * (Math.cos((Math.PI * d) / 2.5) + 1)) / 2, 1.8 / s);
   };
   const vars = {
     "--glass": bar.dark ? `rgba(30, 30, 34, ${a})` : `rgba(236, 236, 240, ${a})`,
-    "--rim": bar.dark ? "rgba(255, 255, 255, 0.78), rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0.55)" : "#fff, rgba(255, 255, 255, 0.43), rgba(255, 255, 255, 0.82)",
+    "--rim": bar.dark ? "rgba(255, 255, 255, 0.59), rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.43)" : "#fff, rgba(255, 255, 255, 0.43), rgba(255, 255, 255, 0.82)",
+    "--dim": bar.dark ? 0.55 : 1, // the dock only darkens what is bright; this preview, all of it
     "--mark": bar.dark ? "color-mix(in srgb, AccentColor 55%, white)" : "AccentColor", // Windows lightens its accent on dark
     "--ink": bar.dark ? "#fff" : "rgba(0, 0, 0, 0.9)",
     "--ph": `${ph}px`,
@@ -323,6 +324,8 @@ export default function Settings() {
   // Icon size lives with the dock (it saves it when its handle is dragged), not in settings.json.
   const [dockSize, setDockSize] = useState(100);
 
+  const [dockProblem, setDockProblem] = useState<string | null>(null); // why the dock is on but did not start
+
   // Windows' own taskbar settings, read from and written to Windows (skin.rs).
   const [win, setWin] = useState<Record<string, number> | null>(null);
   const dark = bar.auto ? !win?.Light : bar.dark; // the glass showing now
@@ -340,6 +343,7 @@ export default function Settings() {
       if (document.hidden) return;
       invoke<number>("dock_size").then(setDockSize, () => {});
       invoke<Record<string, number>>("windows_taskbar").then(setWin, () => {});
+      invoke<string | null>("dock_problem").then(setDockProblem, () => {});
     };
     read();
     if (page !== "taskbar") return;
@@ -500,7 +504,12 @@ export default function Settings() {
         <div className="card">
           <Switch
             label="Glass dock taskbar"
-            help="Turns your taskbar into a glass dock, with the tray and clock in their own pill. The normal taskbar comes back when Pulo quits."
+            help={
+              <>
+                Turns your taskbar into a glass dock, with the tray and clock in their own pill. The normal taskbar comes back when Pulo quits.
+                {bar.on && dockProblem && <span className="warn" role="status"> The dock couldn't start: {dockProblem}.</span>}
+              </>
+            }
             checked={bar.on}
             onChange={(on) => setTaskbar({ on })}
           />
@@ -524,8 +533,8 @@ export default function Settings() {
                 })}
               </div>
             </Row>
-            <Row label="Tint" help={`${Math.max(bar.tint, minTint(dark))}%. Higher hides more of what's behind, so icons and the clock stand out`}>
-              <input type="range" min={minTint(dark)} max={95} step={5} aria-label="Tint" value={Math.max(bar.tint, minTint(dark))} onChange={(e) => setTaskbar({ tint: Number(e.target.value) })} />
+            <Row label="Tint" help={`${Math.max(bar.tint, minTint(dark, bar.blur))}%. Higher hides more of what's behind, so icons and the clock stand out`}>
+              <input type="range" min={minTint(dark, bar.blur)} max={95} step={5} aria-label="Tint" value={Math.max(bar.tint, minTint(dark, bar.blur))} onChange={(e) => setTaskbar({ tint: Number(e.target.value) })} />
             </Row>
             <Row label="Icon size" help={`${dockSize}%. Or point at the dock's right end and drag the line there up or down`}>
               <input
@@ -543,7 +552,7 @@ export default function Settings() {
             </Row>
             <Switch
               label="Blur what's behind"
-              help="Real frosted glass. While it's on, screenshots and screen sharing leave the taskbar out."
+              help="Real glass. With more than one screen, screenshots and screen sharing leave the taskbar out while it's on."
               checked={bar.blur}
               onChange={(blur) => setTaskbar({ blur })}
             />

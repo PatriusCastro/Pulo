@@ -50,7 +50,7 @@ Pulo can also turn the Windows 11 taskbar into a floating glass dock. It's still
 - **Hover:** a glass tile glides between icons, or the icons grow as on a Mac.
 - **Yours to adjust:** dark or light glass (or follow Windows), tint, icon size, and any edge of the screen.
 
-It's off until you turn it on in **Settings → Taskbar**. It needs Windows 11 and the version from [Releases](https://github.com/PatriusCastro/Pulo/releases); the Microsoft Store version doesn't include it yet. While its blur is on, screenshots and screen sharing leave the taskbar out.
+It's off until you turn it on in **Settings → Taskbar**. It needs Windows 11 and the version from [Releases](https://github.com/PatriusCastro/Pulo/releases); the Microsoft Store version doesn't include it yet. With more than one screen, screenshots and screen sharing leave the taskbar out while its blur is on.
 
 ## Features
 

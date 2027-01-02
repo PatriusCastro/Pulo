@@ -1,4 +1,5 @@
 mod agents;
+mod behind;
 mod clip;
 mod skin;
 mod shots;
@@ -760,6 +761,12 @@ fn set_dock_size(size: u32) {
     skin::set_size(size)
 }
 
+/// Why the dock did not start, if it did not (skin.rs).
+#[tauri::command]
+fn dock_problem() -> Option<String> {
+    skin::problem()
+}
+
 /// Windows' own taskbar settings (skin.rs), so the Taskbar page can show them beside the dock's.
 #[tauri::command]
 fn windows_taskbar() -> std::collections::HashMap<String, u32> {
@@ -1233,6 +1240,7 @@ pub fn run() {
             set_taskbar,
             dock_size,
             set_dock_size,
+            dock_problem,
             windows_taskbar,
             set_windows_taskbar,
             wallpaper

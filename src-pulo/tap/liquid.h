@@ -1,11 +1,10 @@
-// The liquid glass drawing: what is behind the taskbar, softly blurred, bent at each pill's edge as
-// by a thick rounded slab, and lit. Apart from tap.cpp so preview.cpp can draw it to a file: the
-// taskbar is kept out of screen capture, so no screenshot shows it.
+// The liquid glass: what is behind the taskbar, blurred, bent at each pill's edge as by a thick
+// rounded slab, and lit. Worked out on the processor, for the pills' own pixels only: as Direct2D
+// effects, on the graphics device Explorer draws with too, it held the taskbar up for 50-170 ms.
+// Apart from tap.cpp so preview.cpp can draw it to a file and check it.
 #pragma once
-#include <d2d1_1.h>
-#include <d2d1_1helper.h>
-#include <d2d1effects.h>
-#include <winrt/base.h>
+#include <windows.h>
+#include <emmintrin.h>
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -16,157 +15,167 @@ struct Lens {
     bool operator==(const Lens&) const = default;
 };
 
-// DIP, and strengths
-constexpr float BLUR_SIGMA = 7;     // shapes behind melt, their colours stay apart
-constexpr float EDGE_SIGMA = 1.5f;  // the curved edge is clearer, so its bending shows
-constexpr float SATURATION = 1.4f;  // blurring greys colours out
-constexpr float DIM = 1.1f, DIM_FROM = 0.41f;  // dark glass darkens what is brighter than DIM_FROM behind it, white by 65%, so white icons and the clock stay readable
-constexpr float WARM = 0.25f;       // and gives back red where it was yellow or orange, which black alone turns olive
-constexpr float BEZEL = 14;         // how far in from the edge the glass curves
-constexpr float BEND = 26;          // how far inward the very edge looks: past the bezel, so it mirrors the inside
-constexpr float RIM_W = 1.1f;       // the lit edge's width
-
-// What shape_lenses works out for each pixel of the strip.
-struct Shape {
-    std::vector<BYTE> map;    // where the glass looks instead: red across, green down, 128 is straight through (D2D's displacement map)
-    std::vector<BYTE> clear;  // alpha: how much of the clearer picture shows
-    std::vector<BYTE> rim;    // alpha: how much the edge glows in the colours behind it
-    std::vector<BYTE> light;  // premultiplied: white glints and the shade inside the edge
+// Lengths in DIP.
+struct Look {
+    float blur = 12;          // sigma: how far shapes behind melt into each other
+    float edge_blur = 8;      // the curved edge is clearer, so its bending shows
+    float saturation = 1.5f;  // blurring greys colours out
+    float dim = 0.66f;        // dark glass: how much white behind is darkened, so white icons and the clock stay readable
+    float lift = 0.07f;       // dark glass: white added all over, so it reads as glass over black too
+    float bezel = 14;         // how far in from the edge the glass curves
+    float bend = 24;          // how far inward the very edge looks: past the bezel, so it mirrors the inside
+    float rim = 0.6f;         // the lit edge, in the colours behind it
+    float glint = 0.55f;      // white light at the corners facing it
 };
 
-inline Shape shape_lenses(UINT w, UINT h, const std::vector<Lens>& lenses, float scale) {
-    size_t n = (size_t)w * h * 4;
-    Shape s{std::vector<BYTE>(n, 128), std::vector<BYTE>(n), std::vector<BYTE>(n), std::vector<BYTE>(n)};
-    for (size_t i = 3; i < n; i += 4) s.map[i] = 255;
-    auto byte = [](float v) { return (BYTE)std::lround(255 * std::clamp(v, 0.f, 1.f)); };
-    for (auto& l : lenses) {
-        float cx = l.x + l.w / 2, cy = l.y + l.h / 2;
-        int x0 = std::max<int>(0, (int)l.x - 2), x1 = std::min<int>((int)w, (int)(l.x + l.w) + 3);
-        int y0 = std::max<int>(0, (int)l.y - 2), y1 = std::min<int>((int)h, (int)(l.y + l.h) + 3);
-        for (int y = y0; y < y1; y++)
-            for (int x = x0; x < x1; x++) {
-                // Distance to a rounded rectangle's edge, and the way out (nx, ny).
-                float px = x + 0.5f - cx, py = y + 0.5f - cy;
-                float qx = std::fabs(px) - l.w / 2 + l.r, qy = std::fabs(py) - l.h / 2 + l.r;
-                float ox = std::max<float>(qx, 0.f), oy = std::max<float>(qy, 0.f), len = std::hypot(ox, oy);
-                float in = (l.r - len - std::min<float>(std::max<float>(qx, qy), 0.f)) / scale;  // DIP inside the edge
-                if (in >= BEZEL) continue;
-                float nx = len > 0 ? ox / len : qx > qy ? 1.f : 0.f, ny = len > 0 ? oy / len : qx > qy ? 0.f : 1.f;
-                if (px < 0) nx = -nx;
-                if (py < 0) ny = -ny;
-                size_t at = ((size_t)y * w + x) * 4;
-                float t = std::clamp(1 - in / BEZEL, 0.f, 1.f);
-                float bend = 1 - std::sqrt(1 - t * t);  // a quarter circle's curve: gentle, then steep at the edge
-                s.map[at + 2] = (BYTE)std::lround(127.5f - 127 * bend * nx);
-                s.map[at + 1] = (BYTE)std::lround(127.5f - 127 * bend * ny);
-                s.clear[at + 3] = byte(t * t * 1.3f);
+class Liquid {
+    // Blue, green, red and nothing, worked on together (SSE2: every x64 processor has it).
+    struct Rgb {
+        __m128 v = _mm_setzero_ps();
+        Rgb() = default;
+        Rgb(__m128 x) : v(x) {}
+        Rgb(float x) : v(_mm_set1_ps(x)) {}
+        friend Rgb operator+(Rgb a, Rgb b) { return _mm_add_ps(a.v, b.v); }
+        friend Rgb operator-(Rgb a, Rgb b) { return _mm_sub_ps(a.v, b.v); }
+        friend Rgb operator*(Rgb a, Rgb b) { return _mm_mul_ps(a.v, b.v); }
+        Rgb held() const { return _mm_min_ps(_mm_max_ps(v, _mm_setzero_ps()), _mm_set1_ps(1)); }  // within 0-1
+        float b() const { return _mm_cvtss_f32(v); }
+        float g() const { return _mm_cvtss_f32(_mm_shuffle_ps(v, v, 1)); }
+        float r() const { return _mm_cvtss_f32(_mm_shuffle_ps(v, v, 2)); }
+        float luma() const { return b() * 0.0722f + g() * 0.7152f + r() * 0.2126f; }
+    };
+    static Rgb mix(Rgb a, Rgb b, float t) { return a + (b - a) * t; }
+    struct Cell {  // one pixel of the curved edge
+        float dx = 0, dy = 0;  // where it looks instead, pixels
+        float clear = 0, rim = 0, glint = 0;
+    };
+    struct Pill {
+        int x0, y0, x1, y1;       // its pixels in the strip
+        std::vector<Cell> cells;
+    };
+    // Half the size: the blur hides it, and it is four times less work.
+    struct Half {
+        int x0 = 0, w = 0, h = 0;
+        std::vector<Rgb> px;
+        Rgb at(float x, float y) const {  // strip pixels
+            float fx = std::clamp((x - x0) / 2 - 0.25f, 0.f, w - 1.001f), fy = std::clamp(y / 2 - 0.25f, 0.f, h - 1.001f);
+            int ix = (int)fx, iy = (int)fy;
+            float u = fx - ix, v = fy - iy;
+            const Rgb *a = &px[(size_t)iy * w + ix], *b = a + w;
+            return mix(mix(a[0], a[1], u), mix(b[0], b[1], u), v);
+        }
+    };
 
-                // Light from the top left, and its echo leaving by the bottom right. Leaning the way out
-                // with the place along the pill gathers it near those corners: a long side lit evenly is only a line.
-                float lx = nx + 0.9f * px / (l.w / 2), ly = ny + 0.35f * py / (l.h / 2), ll = std::max<float>(std::hypot(lx, ly), 0.01f);
-                float facing = -(lx * 0.64f + ly * 0.77f) / ll;
-                float lit = facing > 0 ? facing * facing * facing : -0.6f * facing * facing * facing;
-                float edge = std::clamp(1 - (in - RIM_W) * scale, 0.f, 1.f);  // the lit edge, its inner side smooth
-                float inner = std::exp(-in / 2.5f);
-                s.rim[at + 3] = byte(edge * (0.45f + 0.55f * lit) + 0.25f * inner * lit);
-                float glint = 0.75f * edge * lit * lit + 0.10f * inner * lit;
-                // The darker line just inside the edge, where a thick slab turns light away.
-                float d = (in - 3) / 2.2f, shade = (0.24f * std::exp(-d * d) + 0.10f * t) * (1 - glint) * (1 - edge);
-                s.light[at] = s.light[at + 1] = s.light[at + 2] = byte(glint);
-                s.light[at + 3] = byte(glint + shade);
-            }
+    Look look;
+    float scale = 1;
+    int W = 0, H = 0;
+    std::vector<Pill> pills;
+    std::vector<Rgb> line;
+
+    // One line of a box blur, its ends held: three in a row are close to a Gaussian.
+    void box(Rgb* p, int n, int step, int r) {
+        if (r < 1) return;
+        line.resize(n);
+        for (int i = 0; i < n; i++) line[i] = p[(size_t)i * step];
+        Rgb sum{};
+        for (int i = -r; i <= r; i++) sum = sum + line[std::clamp<int>(i, 0, n - 1)];
+        Rgb f = 1.f / (2 * r + 1);
+        for (int i = 0; i < n; i++) {
+            p[(size_t)i * step] = sum * f;
+            sum = sum + line[std::min<int>(i + r + 1, n - 1)] - line[std::max<int>(i - r, 0)];
+        }
     }
-    return s;
-}
-
-struct Liquid {
-    winrt::com_ptr<ID2D1Bitmap1> behind, map, clear, rim, light;
-    winrt::com_ptr<ID2D1Effect> body, dim, glow, all;
-    std::vector<winrt::com_ptr<ID2D1Effect>> parts;  // the effects between them
-
-    // The whole picture is one effect graph, so what its layers share (the blurs) is drawn once.
-    HRESULT make(ID2D1DeviceContext* dc, UINT w, UINT h, float scale) try {
-        using winrt::check_hresult;
-        auto bitmap = [&](D2D1_ALPHA_MODE alpha) {
-            winrt::com_ptr<ID2D1Bitmap1> b;
-            check_hresult(dc->CreateBitmap({w, h}, nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, alpha)), b.put()));
-            return b;
-        };
-        behind = bitmap(D2D1_ALPHA_MODE_IGNORE), map = bitmap(D2D1_ALPHA_MODE_IGNORE);
-        clear = bitmap(D2D1_ALPHA_MODE_PREMULTIPLIED), rim = bitmap(D2D1_ALPHA_MODE_PREMULTIPLIED), light = bitmap(D2D1_ALPHA_MODE_PREMULTIPLIED);
-        auto effect = [&](const CLSID& id) {
-            winrt::com_ptr<ID2D1Effect> e;
-            check_hresult(dc->CreateEffect(id, e.put()));
-            parts.push_back(e);
-            return e;
-        };
-        // What is behind, blurred, bent, its colours brought back.
-        auto seen = [&](float sigma) {
-            auto blur = effect(CLSID_D2D1GaussianBlur), bend = effect(CLSID_D2D1DisplacementMap), vivid = effect(CLSID_D2D1Saturation);
-            blur->SetInput(0, behind.get());
-            blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, sigma * scale);
-            blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);  // no dark fringe at the edges
-            bend->SetInputEffect(0, blur.get());
-            bend->SetInput(1, map.get());
-            bend->SetValue(D2D1_DISPLACEMENTMAP_PROP_SCALE, 2 * BEND * scale);
-            bend->SetValue(D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT, D2D1_CHANNEL_SELECTOR_R);
-            bend->SetValue(D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT, D2D1_CHANNEL_SELECTOR_G);
-            vivid->SetInputEffect(0, bend.get());
-            vivid->SetValue(D2D1_SATURATION_PROP_SATURATION, SATURATION);
-            return vivid;
-        };
-        auto masked = [&](ID2D1Effect* picture, ID2D1Bitmap1* by) {
-            auto e = effect(CLSID_D2D1Composite);
-            e->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_DESTINATION_IN);
-            e->SetInputEffect(0, picture);
-            e->SetInput(1, by);
-            return e;
-        };
-        body = effect(CLSID_D2D1Composite);
-        body->SetInputEffect(0, seen(BLUR_SIGMA).get());
-        body->SetInputEffect(1, masked(seen(EDGE_SIGMA).get(), clear.get()).get());
-        // Black, more opaque the brighter the picture: white turns grey, and a strong blue or magenta stays.
-        dim = effect(CLSID_D2D1ColorMatrix);
-        dim->SetInputEffect(0, body.get());
-        dim->SetValue(D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT);  // what we give is premultiplied already
-        dim->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1::Matrix5x4F(WARM, 0, 0, DIM * 0.2126f, 0, 0, 0, DIM * 0.7152f, -WARM, 0, 0, DIM * 0.0722f, 0, 0, 0, 0, 0, 0, 0, -DIM * DIM_FROM));
-        dim->SetValue(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, TRUE);  // or dark parts would come out lighter
-        // The edge's own colour: what is behind, much brighter.
-        auto bright = effect(CLSID_D2D1ColorMatrix);
-        bright->SetInputEffect(0, body.get());
-        bright->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1::Matrix5x4F(1.5f, 0, 0, 0, 0, 1.5f, 0, 0, 0, 0, 1.5f, 0, 0, 0, 0, 1, 0.16f, 0.16f, 0.16f, 0));
-        bright->SetValue(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, TRUE);
-        glow = masked(bright.get(), rim.get());
-        all = effect(CLSID_D2D1Composite);
-        return S_OK;
-    } catch (...) {
-        return winrt::to_hresult();
+    void blur(Half& a, float sigma) {  // sigma: strip pixels
+        int r = (int)std::lround((std::sqrt(4 * sigma * sigma / 4 + 1) - 1) / 2);
+        for (int pass = 0; pass < 3; pass++) {
+            for (int y = 0; y < a.h; y++) box(&a.px[(size_t)y * a.w], a.w, 1, r);
+            for (int x = 0; x < a.w; x++) box(&a.px[x], a.h, a.w, r);
+        }
     }
 
-    HRESULT shape(UINT w, UINT h, const std::vector<Lens>& lenses, float scale) {
-        Shape s = shape_lenses(w, h, lenses, scale);
-        for (auto [to, from] : {std::pair{&map, &s.map}, {&clear, &s.clear}, {&rim, &s.rim}, {&light, &s.light}})
-            if (HRESULT hr = (*to)->CopyFromMemory(nullptr, from->data(), w * 4); FAILED(hr)) return hr;
-        return S_OK;
+public:
+    void shape(int w, int h, const std::vector<Lens>& lenses, float dip, const Look& l) {
+        W = w, H = h, scale = dip, look = l;
+        pills.clear();
+        for (auto& p : lenses) {
+            Pill q{std::max<int>(0, (int)p.x - 1), std::max<int>(0, (int)p.y - 1), std::min<int>(w, (int)std::ceil(p.x + p.w) + 1), std::min<int>(h, (int)std::ceil(p.y + p.h) + 1), {}};
+            if (q.x1 <= q.x0 || q.y1 <= q.y0) continue;
+            q.cells.resize((size_t)(q.x1 - q.x0) * (q.y1 - q.y0));
+            float cx = p.x + p.w / 2, cy = p.y + p.h / 2, bezel = std::min<float>(look.bezel, p.h / 2 / scale);
+            for (int y = q.y0; y < q.y1; y++)
+                for (int x = q.x0; x < q.x1; x++) {
+                    // Distance to a rounded rectangle's edge, and the way out (nx, ny).
+                    float px = x + 0.5f - cx, py = y + 0.5f - cy;
+                    float qx = std::fabs(px) - p.w / 2 + p.r, qy = std::fabs(py) - p.h / 2 + p.r;
+                    float ox = std::max<float>(qx, 0.f), oy = std::max<float>(qy, 0.f), len = std::hypot(ox, oy);
+                    float in = (p.r - len - std::min<float>(std::max<float>(qx, qy), 0.f)) / scale;  // DIP inside the edge
+                    if (in >= bezel) continue;
+                    float nx = len > 0 ? ox / len : qx > qy ? 1.f : 0.f, ny = len > 0 ? oy / len : qx > qy ? 0.f : 1.f;
+                    if (px < 0) nx = -nx;
+                    if (py < 0) ny = -ny;
+                    auto& c = q.cells[(size_t)(y - q.y0) * (q.x1 - q.x0) + (x - q.x0)];
+                    float t = std::clamp(1 - in / bezel, 0.f, 1.f);
+                    float bend = (1 - std::sqrt(1 - t * t)) * look.bend * scale;  // a quarter circle's curve: gentle, then steep at the edge
+                    c.dx = -bend * nx, c.dy = -bend * ny;
+                    c.clear = t * t;
+                    // Light from the top left, and its echo leaving by the bottom right. Leaning the way out
+                    // with the place along the pill gathers it near those corners: a long side lit evenly is only a line.
+                    float lx = nx + 0.9f * px / (p.w / 2), ly = ny + 0.35f * py / (p.h / 2), ll = std::max<float>(std::hypot(lx, ly), 0.01f);
+                    float facing = -(lx * 0.64f + ly * 0.77f) / ll;
+                    float lit = facing > 0 ? facing * facing * facing : -0.6f * facing * facing * facing;
+                    float edge = std::clamp(1 - (in - 0.8f) / 0.8f, 0.f, 1.f), inner = std::exp(-in / 3.5f);
+                    c.rim = std::min<float>(look.rim * (edge * (0.6f + 0.8f * lit) + 0.35f * inner * lit), 1.f);
+                    c.glint = std::min<float>(look.glint * (edge * lit * lit + 0.18f * inner * lit), 1.f);
+                }
+            pills.push_back(std::move(q));
+        }
     }
 
-    // pixels: the strip, BGRA. to: a target of the same size.
-    HRESULT draw(ID2D1DeviceContext* dc, ID2D1Bitmap1* to, const BYTE* pixels, UINT w, bool dark) {
-        if (HRESULT hr = behind->CopyFromMemory(nullptr, pixels, w * 4); FAILED(hr)) return hr;
-        UINT32 n = 0;
-        all->SetInputCount(dark ? 4 : 3);
-        all->SetInputEffect(n++, body.get());
-        if (dark) all->SetInputEffect(n++, dim.get());
-        all->SetInputEffect(n++, glow.get());
-        all->SetInput(n, light.get());
-        dc->SetTarget(to);
-        dc->SetDpi(96, 96);  // pixels, like the capture
-        dc->BeginDraw();
-        dc->Clear(D2D1::ColorF(0, 0, 0));
-        dc->SetTransform(D2D1::Matrix3x2F::Identity());
-        dc->DrawImage(all.get(), D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
-        HRESULT hr = dc->EndDraw();
-        dc->SetTarget(nullptr);
-        return hr;
+    // in: the strip, BGRA. out: the same size; only the pills' pixels are written.
+    void draw(const BYTE* in, BYTE* out, bool dark) {
+        for (auto& p : pills) {
+            int reach = (int)((look.blur * 3 + look.bend) * scale);
+            Half a;
+            a.x0 = std::max<int>(0, p.x0 - reach) & ~1;
+            int x1 = std::min<int>(W, p.x1 + reach);
+            a.w = std::max<int>(2, (x1 - a.x0 + 1) / 2), a.h = std::max<int>(2, (H + 1) / 2);
+            a.px.resize((size_t)a.w * a.h);
+            for (int y = 0; y < a.h; y++)
+                for (int x = 0; x < a.w; x++) {
+                    int s[3]{};
+                    for (int j = 0; j < 4; j++) {
+                        const BYTE* q = in + ((size_t)std::min<int>(2 * y + j / 2, H - 1) * W + std::min<int>(a.x0 + 2 * x + j % 2, W - 1)) * 4;
+                        for (int k = 0; k < 3; k++) s[k] += q[k];
+                    }
+                    a.px[(size_t)y * a.w + x] = Rgb(_mm_setr_ps((float)s[0], (float)s[1], (float)s[2], 0)) * (1 / 1020.f);
+                }
+            Half b = a;
+            blur(a, look.blur * scale);
+            blur(b, look.edge_blur * scale);
+            for (int y = p.y0; y < p.y1; y++)
+                for (int x = p.x0; x < p.x1; x++) {
+                    auto& c = p.cells[(size_t)(y - p.y0) * (p.x1 - p.x0) + (x - p.x0)];
+                    float X = x + 0.5f, Y = y + 0.5f;
+                    Rgb smooth = a.at(X + c.dx, Y + c.dy), v = smooth;
+                    if (c.clear > 0.01f) v = mix(v, b.at(X + c.dx, Y + c.dy), c.clear);
+                    auto vivid = [&](Rgb q) { return mix(q.luma(), q, look.saturation).held(); };
+                    v = vivid(v);
+                    if (dark) {
+                        // By the darkest channel: white and grey go dark, a strong yellow or pink stays.
+                        float white = std::min<float>(std::min<float>(v.b(), v.g()), v.r());
+                        v = mix(v * (1 - look.dim * std::clamp(0.75f * white + 0.55f * v.luma() - 0.2f, 0.f, 1.f)), 1.f, look.lift);
+                    }
+                    if (c.rim > 0) v = mix(v, (vivid(smooth) * 1.5f + 0.16f).held(), c.rim);  // from the smooth picture, or the edge comes out in bits
+                    v = mix(v, 1.f, c.glint);
+                    // Ordered noise of under one level: the wide gradients showed steps.
+                    static constexpr float D[4][4]{{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+                    BYTE* o = out + ((size_t)y * W + x) * 4;
+                    __m128i n = _mm_cvttps_epi32((v.held() * 255 + D[y & 3][x & 3] / 16).v);
+                    n = _mm_packus_epi16(_mm_packs_epi32(n, n), n);
+                    int bgr = _mm_cvtsi128_si32(n);
+                    memcpy(o, &bgr, 4);
+                    o[3] = 255;
+                }
+        }
     }
 };

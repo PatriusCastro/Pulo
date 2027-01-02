@@ -14,9 +14,6 @@
 #undef GetCurrentTime // clashes with a XAML method name
 #include <dwmapi.h>
 #include <commctrl.h>
-#include <d2d1_1.h>
-#include <d2d1_1helper.h>
-#include <d2d1effects.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <unknwn.h>
@@ -49,6 +46,7 @@
 #include <memory>
 #include <mutex>
 #include <share.h>
+#include <string>
 #include <thread>
 #include <vector>
 #include "liquid.h"
@@ -100,11 +98,23 @@ static std::atomic<int> g_tint{15};      // % the glass's colour covers what is 
 constexpr int SIZE_MAX_PCT = 125;  // above it there is no room for the marks and INSET in a 48 DIP bar
 static std::atomic<int> g_size{100};     // % of Windows' icon size; set by dragging the handle, saved by us
 static std::atomic<int> g_edge{3};      // the screen edge the taskbar is on: 0 left, 1 top, 2 right, 3 bottom
+static std::atomic<bool> g_magnifier{true};  // false once reading behind the taskbar failed (see Without)
 static std::atomic<int> g_hovering;      // taskbars with the mouse on them: the glass waits meanwhile
 
 static DWORD reg(const wchar_t* name, DWORD fallback) {
     DWORD v = 0, n = sizeof v;
     return RegGetValueW(HKEY_CURRENT_USER, L"Software\\Pulo\\Taskbar", name, RRF_RT_REG_DWORD, nullptr, &v, &n) == ERROR_SUCCESS ? v : fallback;
+}
+
+// How far this copy got, for Pulo's Settings to explain a taskbar that stays as it was (skin.rs explain):
+// 1 loaded, 2 XAML diagnostics connected, 3 found the taskbar, 4 styled it. It only goes up.
+static void reached(DWORD step) {
+    static std::mutex lock;
+    static DWORD best = 0;
+    std::lock_guard l(lock);
+    if (step <= best) return;
+    best = step;
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Pulo\\Taskbar", L"Step", REG_DWORD, &step, sizeof step);
 }
 
 // The style holds only while Pulo (the Owner pid) runs, so a crash or a kill gives the taskbar back.
@@ -135,6 +145,7 @@ static void read_settings() {
     g_on = reg(L"On", 0) != 0 && owner_alive();
     g_magnify = (int)min(reg(L"Magnify", 35), 60u);
     g_blur = reg(L"Blur", 1) != 0;
+    g_magnifier = true;  // Pulo may have started again
     g_glide = reg(L"Glide", 1) != 0;
     g_dark = reg(L"Dark", 1) != 0;
     g_smart = reg(L"Smart", 0) != 0;
@@ -196,7 +207,7 @@ struct Pill {
         bool faint = dark && lit;
         auto a = (uint8_t)(cover * 255 / 100);
         tintBrush.Color(dark ? winrt::Windows::UI::Color{a, 30, 30, 34} : winrt::Windows::UI::Color{a, 236, 236, 240});
-        sheenTop.Color({14, 255, 255, 255});
+        sheenTop.Color({(uint8_t)(faint ? 0 : 14), 255, 255, 255});
         // Light catches the top left corner and leaves by the bottom right, as on the edge of real glass.
         rimTop.Color({(uint8_t)(faint ? 20 : dark ? 200 : 255), 255, 255, 255});
         rimMid.Color({(uint8_t)(faint ? 20 : dark ? 34 : 110), 255, 255, 255});
@@ -316,23 +327,73 @@ struct Pill {
 
 // ---- glass: the desktop behind the taskbar, blurred --------------------------------------------
 //
-// The taskbar window is kept out of screen capture, so desktop duplication of its screen shows
-// what is behind it. A thread reads that strip back (only when it changed, at most 10 times a
-// second) and draws it once as liquid glass (liquid.h) with Direct2D, on the GPU DWM composes on, into a
-// composition surface, and the pills show that surface. Drawing at capture, not per frame, keeps hover animations cheap.
+// Desktop duplication tells when the taskbar's strip of the screen changes. What is behind the taskbar
+// then comes from the Magnifier API, which can leave one window out, so screenshots still show the
+// taskbar. Where that can't be used (see alone), the taskbar is kept out of all screen capture, and the
+// duplication itself shows what is behind. A thread reads that strip (only when it changed, at most 30 times a
+// second), makes liquid glass of it (liquid.h) and puts that into a
+// composition surface on the GPU DWM composes on, and the pills show that surface. Drawing at capture, not per frame, keeps hover animations cheap.
 
-constexpr ULONGLONG QUIET_MS = 400;  // the glass then lags what is behind by at most this
-constexpr DWORD MIN_FRAME_MS = 100;  // 10 updates a second: plenty for a heavy blur; busy screens behind redrew it 13 times a second
+constexpr ULONGLONG QUIET_MS = 120;  // the glass then lags what is behind by at most this
+constexpr DWORD MIN_FRAME_MS = 33;  // 30 updates a second: at 10, scrolling behind the glass moved in steps
 
 struct Glass {
     RECT strip{};  // the taskbar window, screen pixels
     wuc::CompositionBrush brush{nullptr};
     float scale = 1;
+    bool alone = false;  // read with the Magnifier API: screenshots may show the taskbar
     std::mutex lock;
     std::vector<Lens> lenses;  // where the pills are, guarded by lock: the glass bends at their edges
     bool dark = true;          // guarded by lock
     std::atomic<bool> moved{false};  // lenses or dark changed: draw again
     std::atomic<bool> quit{false};  // its thread then ends by itself: a draw can take seconds, and the taskbar must not wait for it
+};
+
+// The Magnifier API is known to crash now and then with more than one screen (Chrome's capturer
+// stays off it then, too).
+static bool alone() {
+    return g_magnifier && GetSystemMetrics(SM_CMONITORS) == 1;
+}
+
+// Reads a part of the screen as it would be without one window. Pulo does it (behind.rs): the
+// Magnifier API in Explorer itself froze the taskbar for 50-1300 ms as windows opened and closed.
+struct Without {
+    struct Ask {  // as in behind.rs; the pixels follow
+        RECT part;
+        UINT64 without;
+        UINT32 ok, pad;
+    };
+    static constexpr size_t ROOM = 8192 * 256 * 4;
+    handle map, ask, done;
+    Ask* head = nullptr;
+    RECT part{};
+    HWND window = nullptr;
+
+    bool open(HWND w, const RECT& r) {
+        window = w, part = r;
+        auto name = [](const wchar_t* what) { return L"Local\\PuloBehind" + std::wstring(what) + L"-" + std::to_wstring(reg(L"Owner", 0)); };
+        map.attach(OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name(L"").c_str()));
+        ask.attach(OpenEventW(EVENT_MODIFY_STATE, FALSE, name(L"Ask").c_str()));
+        done.attach(OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, name(L"Done").c_str()));
+        if (map) head = (Ask*)MapViewOfFile(map.get(), FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        return head && ask && done && bytes() <= ROOM;
+    }
+    size_t bytes() const { return (size_t)(part.right - part.left) * 4 * (part.bottom - part.top); }
+
+    // False when it gave nothing in time.
+    bool read(std::vector<BYTE>& into) {
+        ResetEvent(done.get());  // an answer that came too late
+        head->part = part, head->without = (UINT64)window, head->ok = 0;
+        SetEvent(ask.get());
+        if (WaitForSingleObject(done.get(), 300) != WAIT_OBJECT_0 || !head->ok) return false;
+        auto px = (const BYTE*)(head + 1);
+        into.assign(px, px + bytes());
+        return true;
+    }
+
+    ~Without() {
+        if (head) UnmapViewOfFile(head);
+    }
 };
 
 static com_ptr<IDXGIOutput1> output_for(HMONITOR mon, com_ptr<IDXGIAdapter1>& adapter_out) {
@@ -380,16 +441,11 @@ static bool failed(const wchar_t* what, HRESULT hr) {
     return SUCCEEDED(hr);
 }
 
-// Copies the strip into the surface whenever it changes. Runs until quit; gets a new duplication
-// when Windows takes it away (a mode change, the secure desktop).
-// dev captures (the screen's own GPU; capD2 is its Direct2D, for the lock); d2 draws (the GPU DWM composes on).
-static void copy_loop(std::shared_ptr<Glass> g, com_ptr<ID3D11Device> dev, com_ptr<ID2D1Device> capD2, com_ptr<ID2D1Device> d2, com_ptr<IDXGIOutput1> out, wuc::CompositionDrawingSurface surface) {
+// Draws the strip as glass whenever it changes. Runs until quit; gets a new duplication when Windows
+// takes it away (a mode change, the secure desktop).
+// dev captures (the screen's own GPU); show is on the GPU DWM composes on.
+static void copy_loop(std::shared_ptr<Glass> g, HWND bar, com_ptr<ID3D11Device> dev, com_ptr<IDXGIOutput1> out, com_ptr<IDXGISwapChain1> show) {
     try {
-        // Screens on one GPU share its device; Direct2D draws on it too, so our own calls take its lock.
-        com_ptr<ID2D1Factory> fac;
-        capD2->GetFactory(fac.put());
-        auto mt = fac.as<ID2D1Multithread>();
-        auto locked = [&](auto&& fn) { mt->Enter(); fn(); mt->Leave(); };
         DXGI_OUTPUT_DESC od;
         out->GetDesc(&od);
         // shortcut: rotated screens are not handled (the strip would come out sideways); rotate it when someone needs that
@@ -399,55 +455,52 @@ static void copy_loop(std::shared_ptr<Glass> g, com_ptr<ID3D11Device> dev, com_p
         if (box.right <= box.left || box.bottom <= box.top) return;
         com_ptr<ID3D11DeviceContext> ctx;
         dev->GetImmediateContext(ctx.put());
-        auto interop = surface.as<ABI::Windows::UI::Composition::ICompositionDrawingSurfaceInterop>();
         com_ptr<IDXGIOutputDuplication> dup;
         std::vector<BYTE> meta, prev, cur;
         com_ptr<ID3D11Texture2D> staging;  // the strip read back, to tell real changes from our own redraws
-        std::unique_ptr<Liquid> liquid;
-        com_ptr<ID2D1DeviceContext> mine;  // ours, for the effects; the surface's only gets the result
-        com_ptr<ID2D1Bitmap1> done;        // the finished strip, at the surface's size
-        auto size = surface.Size();
-        UINT sw = (UINT)size.Width, sh = (UINT)size.Height;
+        Liquid liquid;
+        std::vector<BYTE> glass;
         D3D11_TEXTURE2D_DESC sd{box.right - box.left, box.bottom - box.top, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
         ULONGLONG last = 0;
         bool first = true, stale = false;
+        int misses = 0;
         ULONGLONG quietUntil = 0;  // after a check that found no change, the next waits till then
         auto draw = [&] {
             if (prev.size() != (size_t)sd.Width * sd.Height * 4) return;  // prev: the strip last read back
             ULONGLONG t1 = GetTickCount64();
-            // Drawn on our own context first: inside the surface's BeginDraw, the blur took 100-200 ms in
-            // Explorer and the taskbar waited out every one of them (a copy of these steps outside
-            // Explorer froze nothing). Inside it, only a copy.
-            if (!mine && !failed(L"context", d2->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mine.put()))) return;
-            if (!done && !failed(L"target", mine->CreateBitmap(D2D1::SizeU(sw, sh), nullptr, 0,
-                    D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), done.put()))) return;
-            if (!liquid) {
-                auto made = std::make_unique<Liquid>();
-                if (!failed(L"effects", made->make(mine.get(), sd.Width, sd.Height, g->scale))) return;
-                liquid = std::move(made);
-                g->moved = true;
-            }
             std::vector<Lens> lenses;
             bool dark, shape = g->moved.exchange(false);
             {
                 std::lock_guard l(g->lock);
                 lenses = g->lenses, dark = g->dark;
             }
-            if (shape) failed(L"lenses", liquid->shape(sd.Width, sd.Height, lenses, g->scale));
-            // Uploaded from the read-back copy: the capture may be on another GPU than the drawing.
-            failed(L"effects EndDraw", liquid->draw(mine.get(), done.get(), prev.data(), sd.Width, dark));
-            com_ptr<ID2D1DeviceContext> dc;
-            POINT at{};
-            HRESULT hb = interop->BeginDraw(nullptr, __uuidof(ID2D1DeviceContext), dc.put_void(), &at);
-            if (!failed(L"BeginDraw", hb)) return;
-            dc->SetDpi(96, 96);
-            dc->SetTransform(D2D1::Matrix3x2F::Identity());
-            dc->DrawBitmap(done.get(), D2D1::RectF((float)at.x, (float)at.y, (float)(at.x + sw), (float)(at.y + sh)), 1, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
-            failed(L"EndDraw", interop->EndDraw());
+            if (shape || glass.empty()) {
+                liquid.shape(sd.Width, sd.Height, lenses, g->scale, {});
+                glass.assign(prev.size(), 0);
+            }
+            liquid.draw(prev.data(), glass.data(), dark);
+            com_ptr<ID3D11Texture2D> back;
+            com_ptr<ID3D11Device> on;
+            com_ptr<ID3D11DeviceContext> up;
+            if (!failed(L"buffer", show->GetBuffer(0, IID_PPV_ARGS(back.put())))) return;
+            back->GetDevice(on.put());
+            on->GetImmediateContext(up.put());
+            up->UpdateSubresource(back.get(), 0, nullptr, glass.data(), sd.Width * 4, 0);
+            failed(L"present", show->Present(0, 0));
             // A draw on the external screen once took 12 s and it is not known why: keep a trace.
             if (static std::atomic<int> told; GetTickCount64() - t1 > 1000 && told++ < 20) log(L"slow glass draw: %llu ms at %ld,%ld\n", GetTickCount64() - t1, g->strip.left, g->strip.top);
         };
+        Without without;
+        if (g->alone) {
+            LONG x = od.DesktopCoordinates.left, y = od.DesktopCoordinates.top;
+            if (!without.open(bar, {x + (LONG)box.left, y + (LONG)box.top, x + (LONG)box.right, y + (LONG)box.bottom})) {
+                log(L"nobody to read behind the taskbar, error %lu\n", GetLastError());
+                g_magnifier = false;  // the taskbar starts the glass again, without it
+                return;
+            }
+        }
         while (!g->quit) {
+            if (g->alone && !alone()) return;  // a second screen came: the same
             if (g->moved) draw();
             if (!dup && FAILED(out->DuplicateOutput(dev.get(), dup.put()))) {
                 for (int i = 0; i < 5 && !g->quit; i++) Sleep(50);  // the thread before this one may still hold it: try again soon
@@ -473,29 +526,30 @@ static void copy_loop(std::shared_ptr<Glass> g, com_ptr<ID3D11Device> dev, com_p
             if ((first && info.LastPresentTime.QuadPart != 0) || strip) {
                 first = false;
                 // Each glass update redraws the taskbar, which DWM reports as a change in the strip
-                // even though the capture leaves the taskbar out. Only a real change is drawn.
+                // even when the capture leaves the taskbar out. Only a real change is drawn.
                 bool changed = true;
+                auto compare = [&] {
+                    changed = cur != prev;
+                    if (changed) std::swap(cur, prev);
+                    quietUntil = changed ? 0 : GetTickCount64() + QUIET_MS;
+                };
                 auto tex = res.try_as<ID3D11Texture2D>();
-                if (tex && (staging || SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, staging.put())))) {
-                    locked([&] { ctx->CopySubresourceRegion(staging.get(), 0, 0, 0, 0, tex.get(), 0, &box), ctx->Flush(); });
-                    // A waiting Map holds the device's lock until the GPU is done, and the taskbar's
-                    // thread needs that lock to draw: it froze for up to a second. Ask, and sleep between asks.
+                if (g->alone) {
+                    if (without.read(cur)) misses = 0, compare();
+                    else if (changed = false; ++misses > 20) {
+                        log(L"the magnifier gives nothing\n");
+                        g_magnifier = false;
+                        return;
+                    }
+                } else if (tex && (staging || SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, staging.put())))) {
+                    ctx->CopySubresourceRegion(staging.get(), 0, 0, 0, 0, tex.get(), 0, &box);
                     D3D11_MAPPED_SUBRESOURCE m;
-                    ULONGLONG t0 = GetTickCount64();
-                    HRESULT mh;
-                    auto ask = [&] { locked([&] { mh = ctx->Map(staging.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m); }); return mh; };
-                    while (ask() == DXGI_ERROR_WAS_STILL_DRAWING && !g->quit && GetTickCount64() - t0 < 500)
-                        Sleep(1);
-                    if (SUCCEEDED(mh)) {
+                    if (SUCCEEDED(ctx->Map(staging.get(), 0, D3D11_MAP_READ, 0, &m))) {
                         size_t row = sd.Width * 4;
                         cur.resize(row * sd.Height);
-                        locked([&] {
-                            for (UINT y = 0; y < sd.Height; y++) memcpy(cur.data() + y * row, (BYTE*)m.pData + y * m.RowPitch, row);
-                            ctx->Unmap(staging.get(), 0);
-                        });
-                        changed = cur != prev;
-                        if (changed) std::swap(cur, prev);
-                        quietUntil = changed ? 0 : GetTickCount64() + QUIET_MS;
+                        for (UINT y = 0; y < sd.Height; y++) memcpy(cur.data() + y * row, (BYTE*)m.pData + y * m.RowPitch, row);
+                        ctx->Unmap(staging.get(), 0);
+                        compare();
                     }
                 }
                 if (tex && changed) draw();
@@ -530,11 +584,10 @@ static bool shown_rect(HWND bar, RECT* r) {
 
 // Making a GPU device takes up to 400 ms, and the taskbar waits meanwhile: keep one per GPU.
 // shortcut: leaked on purpose (releasing devices while the DLL unloads can hang); a few MB in Explorer until it restarts.
-static com_ptr<ID2D1Device> devices_for(IDXGIAdapter1* adapter, com_ptr<ID3D11Device>& dev) {
+static com_ptr<ID3D11Device> device_for(IDXGIAdapter1* adapter) {
     struct Made {
         LUID gpu;
         com_ptr<ID3D11Device> dev;
-        com_ptr<ID2D1Device> d2;
     };
     static auto& made = *new std::vector<Made>;
     static std::mutex lock;
@@ -542,45 +595,47 @@ static com_ptr<ID2D1Device> devices_for(IDXGIAdapter1* adapter, com_ptr<ID3D11De
     if (FAILED(adapter->GetDesc1(&ad))) return nullptr;
     std::lock_guard l(lock);
     for (auto& m : made)
-        if (m.gpu.LowPart == ad.AdapterLuid.LowPart && m.gpu.HighPart == ad.AdapterLuid.HighPart && m.dev->GetDeviceRemovedReason() == S_OK) {
-            dev = m.dev;
-            return m.d2;
-        }
-    com_ptr<ID2D1Factory1> d2f;
-    com_ptr<ID2D1Device> d2;
+        if (m.gpu.LowPart == ad.AdapterLuid.LowPart && m.gpu.HighPart == ad.AdapterLuid.HighPart && m.dev->GetDeviceRemovedReason() == S_OK) return m.dev;
+    com_ptr<ID3D11Device> dev;
     if (FAILED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, dev.put(), nullptr, nullptr)))
         return nullptr;
-    if (auto mt = dev.try_as<ID3D10Multithread>()) mt->SetMultithreadProtected(TRUE);  // the compositor and each screen's thread use it
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, d2f.put())) || FAILED(d2f->CreateDevice(dev.as<IDXGIDevice>().get(), d2.put())))
-        return nullptr;
-    made.push_back({ad.AdapterLuid, dev, d2});
-    return d2;
+    if (auto mt = dev.try_as<ID3D10Multithread>()) mt->SetMultithreadProtected(TRUE);  // each screen's thread uses it
+    made.push_back({ad.AdapterLuid, dev});
+    return dev;
 }
 
 static std::shared_ptr<Glass> make_glass(HWND bar, const wuc::Compositor& c, float scale) {
     auto g = std::make_shared<Glass>();
     shown_rect(bar, &g->strip);
     g->scale = scale;
+    g->alone = alone();
     com_ptr<IDXGIAdapter1> adapter;
     auto out = output_for(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), adapter);
     if (!out) return nullptr;
-    com_ptr<ID3D11Device> cap, dev;
-    auto capD2 = devices_for(adapter.get(), cap);
-    if (!capD2) return nullptr;
+    auto cap = device_for(adapter.get());
+    if (!cap) return nullptr;
     // DWM composes on the main screen's GPU. Surfaces made on another one (the external screen's)
     // were copied across GPUs on each update, and the taskbar waited for that: up to a second.
     com_ptr<IDXGIAdapter1> primary;
-    auto d2 = output_for(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), primary) ? devices_for(primary.get(), dev) : nullptr;
-    if (!d2) d2 = capD2;
-    wuc::CompositionGraphicsDevice gd{nullptr};
-    check_hresult(c.as<ABI::Windows::UI::Composition::ICompositorInterop>()->CreateGraphicsDevice(
-        d2.get(), reinterpret_cast<ABI::Windows::UI::Composition::ICompositionGraphicsDevice**>(put_abi(gd))));
-    auto surface = gd.CreateDrawingSurface({(float)(g->strip.right - g->strip.left), (float)(g->strip.bottom - g->strip.top)},
-                                           Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, Windows::Graphics::DirectX::DirectXAlphaMode::Premultiplied);
+    auto dev = output_for(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), primary) ? device_for(primary.get()) : nullptr;
+    if (!dev) dev = cap;
+    // A swap chain of our own, not a drawing surface of the taskbar's compositor: each update of one
+    // held the taskbar up, for 50-110 ms as windows opened and closed.
+    com_ptr<IDXGIAdapter> on;
+    com_ptr<IDXGIFactory2> factory;
+    check_hresult(dev.as<IDXGIDevice>()->GetAdapter(on.put()));
+    check_hresult(on->GetParent(IID_PPV_ARGS(factory.put())));
+    DXGI_SWAP_CHAIN_DESC1 sc{(UINT)(g->strip.right - g->strip.left), (UINT)(g->strip.bottom - g->strip.top), DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0},
+                             DXGI_USAGE_RENDER_TARGET_OUTPUT, 2, DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_ALPHA_MODE_PREMULTIPLIED, 0};
+    com_ptr<IDXGISwapChain1> show;
+    check_hresult(factory->CreateSwapChainForComposition(dev.get(), &sc, nullptr, show.put()));
+    wuc::ICompositionSurface surface{nullptr};
+    check_hresult(c.as<ABI::Windows::UI::Composition::ICompositorInterop>()->CreateCompositionSurfaceForSwapChain(
+        show.get(), reinterpret_cast<ABI::Windows::UI::Composition::ICompositionSurface**>(put_abi(surface))));
     auto brush = c.CreateSurfaceBrush(surface);
     brush.Stretch(wuc::CompositionStretch::Fill);  // the strip's pixels over its DIP size
     g->brush = brush;
-    std::thread(copy_loop, g, cap, capD2, d2, out, surface).detach();  // the DLL is pinned, so its code stays
+    std::thread(copy_loop, g, bar, cap, out, show).detach();  // the DLL is pinned, so its code stays
     return g;
 }
 
@@ -1498,6 +1553,7 @@ static void apply(Frame& f) {
         f.grow.Insert(L"Scale", anim);
 
         if (f.watch) f.watch.Start();
+        reached(4);
         log(L"styled a taskbar\n");
         return;  // host is not laid out yet, so transforms to it throw; inserting it brings a layout pass
     }
@@ -1582,12 +1638,12 @@ static void apply(Frame& f) {
     set_shape(f, host);
     RECT wr{};
     bool want = g_blur && f.bar && shown_rect(f.bar, &wr);
-    if (f.glass && (!want || !EqualRect(&wr, &f.glass->strip))) {
+    if (f.glass && (!want || !EqualRect(&wr, &f.glass->strip) || f.glass->alone != alone())) {
         f.drop_glass();
         f.tasks->backdrop(nullptr, {}, {});
         f.trayPill->backdrop(nullptr, {}, {});
     }
-    exclude(f, want);
+    exclude(f, want && !alone());
     float scale = (float)fe.XamlRoot().RasterizationScale();
     if (want && !f.glass) {
         f.glass = make_glass(f.bar, f.root.Compositor(), scale);
@@ -1636,6 +1692,7 @@ static void add_frame(const FrameworkElement& fe) {
         std::erase_if(g_frames, [](auto& p) { return !p->frame.get(); });
         g_frames.push_back(f);
     }
+    reached(3);
     log(L"taskbar frame on thread %u, queue %d\n", GetCurrentThreadId(), f->queue != nullptr);
     // Each layout pass re-checks the look: children arrive late, buttons come and go.
     std::weak_ptr<Frame> self = f;
@@ -1715,6 +1772,7 @@ static void add_frame(const FrameworkElement& fe) {
             if (!p) return;
             if (!p->frame.get()) return p->gone(), p->watch.Stop();
             if (auto host = p->host.get(); host && p->styled) set_shape(*p, host), draw_marks(*p);  // a mark can change colour without a layout pass
+            if (p->glass && p->glass->alone != alone()) apply(*p);
         } catch (...) {
         }
     });
@@ -1830,6 +1888,7 @@ struct Tap : implements<Tap, IObjectWithSite> {
                     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                     HRESULT hr = w->diag.as<IVisualTreeService3>()->AdviseVisualTreeChange(w.get());
                     log(L"Advise 0x%08X\n", hr);
+                    if (SUCCEEDED(hr)) reached(2);
                 } catch (...) {
                     log(L"Advise threw\n");
                 }
@@ -1894,16 +1953,18 @@ static void start() {
         }
         HRESULT hr = E_FAIL;
         // Every name not found: the taskbar's XAML is not up yet (Explorer just started). Pulo
-        // won't load us again while our window exists, so keep trying for a minute.
-        for (int tries = 0; tries < 30 && !g_dead; tries++, Sleep(2000)) {
+        // won't load us again while our window exists, so keep trying: giving up left a slow PC without the
+        // dock until Explorer restarted.
+        for (int tries = 0; !g_dead; tries++, Sleep(tries < 30 ? 2000 : 10000)) {
             for (int i = 1; i <= 100; i++) {
                 wchar_t name[64];
                 swprintf_s(name, L"VisualDiagConnection%d", i);
                 hr = ixde(name, GetCurrentProcessId(), L"", path, CLSID_PuloTap, nullptr);
                 if (hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) break;  // that name is taken: try the next
             }
-            log(L"InitializeXamlDiagnosticsEx 0x%08X (%s)\n", hr, path);
-            if (hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) break;
+            bool waiting = hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+            if (!waiting || tries % 30 == 0) log(L"InitializeXamlDiagnosticsEx 0x%08X, try %d (%s)\n", hr, tries + 1, path);
+            if (!waiting) break;
         }
     }).detach();
 }
@@ -1917,6 +1978,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PuloHook(int code, WPARAM w, L
             g_started = true;
             try {
                 log(L"--- loaded into %u\n", GetCurrentProcessId());
+                reached(1);
                 make_window();
                 read_settings();
                 start();

@@ -21,7 +21,7 @@ use windows::{
         Foundation::*,
         System::{
             LibraryLoader::{GetProcAddress, LoadLibraryW},
-            Registry::{RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD},
+            Registry::{RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RRF_RT_REG_SZ},
             SystemInformation::GetTickCount64,
         },
         UI::{
@@ -62,10 +62,15 @@ static ON: AtomicBool = AtomicBool::new(false);
 static SHOWN: Mutex<Option<(Style, bool)>> = Mutex::new(None); // the style last sent, and whether its glass was dark
 static DLL: Mutex<Option<PathBuf>> = Mutex::new(None);
 static NEXT_TRY: AtomicU64 = AtomicU64::new(0);
+static TRIED: AtomicU64 = AtomicU64::new(0); // when the DLL was last sent to Explorer; 0: not yet
+static FAILED: Mutex<Option<String>> = Mutex::new(None); // why Windows would not load it, the last time
 
 /// After saving settings and at start.
 pub fn apply(app: &AppHandle, s: &Style) {
     ON.store(s.on, Relaxed);
+    if s.on && s.blur {
+        crate::behind::serve();
+    }
     show(s);
     {
         let mut dll = DLL.lock().unwrap();
@@ -110,12 +115,64 @@ pub fn tick() {
         return;
     }
     NEXT_TRY.store(now + 10_000, Relaxed); // Explorer may still be starting: try again in 10 s
-    let Some(dll) = DLL.lock().unwrap().clone() else { return };
+    let Some(dll) = DLL.lock().unwrap().clone() else {
+        *FAILED.lock().unwrap() = Some("its file is missing. Installing Pulo again puts it back".into());
+        return;
+    };
+    TRIED.store(now.max(1), Relaxed);
     std::thread::spawn(move || {
-        if let Err(e) = inject(&dll) {
-            eprintln!("taskbar style: {e}");
-        }
+        *FAILED.lock().unwrap() = inject(&dll).err().map(|e| format!("Windows wouldn't load it: {} ({:#010x})", e.message().trim_end_matches(['.', ' ']), e.code().0));
     });
+}
+
+/// Why the dock is on and the taskbar still looks as it did, for Settings. None: it works, or has only just started.
+pub fn problem() -> Option<String> {
+    if !ON.load(Relaxed) {
+        return None;
+    }
+    let waited = match TRIED.load(Relaxed) {
+        0 => 0,
+        t => unsafe { GetTickCount64() }.saturating_sub(t),
+    };
+    let failed = FAILED.lock().unwrap().clone();
+    explain(text(w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuild")).parse().unwrap_or(0), &text(w!("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"), w!("PROCESSOR_ARCHITECTURE")), failed, window().is_some(), dword("Step"), waited)
+}
+
+/// step: how far the DLL got in Explorer (tap.cpp reached).
+fn explain(build: u32, arch: &str, failed: Option<String>, loaded: bool, step: u32, waited_ms: u64) -> Option<String> {
+    if build != 0 && build < 22000 {
+        return Some("it needs Windows 11".into());
+    }
+    if arch.eq_ignore_ascii_case("ARM64") {
+        return Some("it doesn't work on ARM (Snapdragon) PCs yet".into());
+    }
+    if let Some(why) = failed.filter(|_| !loaded) {
+        return Some(why);
+    }
+    // Explorer may be starting: it is asked every 10 s, and the DLL waits for the taskbar, which can take a while at sign-in.
+    // Step 0: a DLL from before it said how far it got, still in Explorer after an update.
+    if loaded && (step == 0 || step >= 4) || waited_ms < if loaded { 60_000 } else { 5_000 } {
+        return None;
+    }
+    Some(if !loaded {
+        "Explorer didn't load it. Security software may be blocking it".into()
+    } else {
+        format!("it doesn't know this version of the taskbar yet (Windows build {build}, step {step})")
+    })
+}
+
+fn text(key: PCWSTR, name: PCWSTR) -> String {
+    let (mut buf, mut n) = ([0u16; 64], 128u32);
+    let ok = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as _), Some(&mut n)) }.is_ok();
+    if ok { String::from_utf16_lossy(&buf).trim_end_matches('\0').to_string() } else { String::new() }
+}
+
+fn dword(name: &str) -> u32 {
+    let (mut v, mut n) = (0u32, 4u32);
+    unsafe {
+        let _ = RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Pulo\\Taskbar"), &HSTRING::from(name), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as _), Some(&mut n));
+    }
+    v
 }
 
 fn window() -> Option<HWND> {
@@ -261,6 +318,21 @@ pub fn inject(dll: &Path) -> windows::core::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explains_a_dock_that_did_not_start() {
+        let e = |build, arch, failed: Option<&str>, loaded, step, waited| super::explain(build, arch, failed.map(String::from), loaded, step, waited);
+        assert_eq!(e(26100, "AMD64", None, true, 4, 60_000), None); // works
+        assert_eq!(e(26100, "AMD64", None, false, 0, 0), None); // not tried yet
+        assert_eq!(e(26100, "AMD64", None, true, 1, 3_000), None); // starting
+        assert_eq!(e(26100, "AMD64", None, true, 0, 60_000), None); // an older DLL, which doesn't say
+        assert_eq!(e(26100, "AMD64", Some("old"), true, 4, 60_000), None); // failed once, then worked
+        assert_eq!(e(26100, "AMD64", Some("blocked"), false, 0, 0).unwrap(), "blocked");
+        assert!(e(19045, "AMD64", None, false, 0, 0).unwrap().contains("Windows 11"));
+        assert!(e(26100, "ARM64", None, false, 0, 0).unwrap().contains("ARM"));
+        assert!(e(26100, "AMD64", None, false, 4, 60_000).unwrap().contains("Security software")); // step is from an earlier Explorer
+        assert!(e(22631, "AMD64", None, true, 2, 61_000).unwrap().contains("22631, step 2"));
+    }
+
     /// Live: loads a copy of tap/out/pulo_tap.dll into Explorer; it logs next to the copy in %TEMP%.
     /// Only when no copy is loaded yet (see the module comment).
     #[test]

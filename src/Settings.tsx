@@ -324,6 +324,8 @@ export default function Settings() {
   // Icon size lives with the dock (it saves it when its handle is dragged), not in settings.json.
   const [dockSize, setDockSize] = useState(100);
 
+  const [dockProblem, setDockProblem] = useState<string | null>(null); // why the dock is on but did not start
+
   // Windows' own taskbar settings, read from and written to Windows (skin.rs).
   const [win, setWin] = useState<Record<string, number> | null>(null);
   const dark = bar.auto ? !win?.Light : bar.dark; // the glass showing now
@@ -341,6 +343,7 @@ export default function Settings() {
       if (document.hidden) return;
       invoke<number>("dock_size").then(setDockSize, () => {});
       invoke<Record<string, number>>("windows_taskbar").then(setWin, () => {});
+      invoke<string | null>("dock_problem").then(setDockProblem, () => {});
     };
     read();
     if (page !== "taskbar") return;
@@ -501,7 +504,12 @@ export default function Settings() {
         <div className="card">
           <Switch
             label="Glass dock taskbar"
-            help="Turns your taskbar into a glass dock, with the tray and clock in their own pill. The normal taskbar comes back when Pulo quits."
+            help={
+              <>
+                Turns your taskbar into a glass dock, with the tray and clock in their own pill. The normal taskbar comes back when Pulo quits.
+                {bar.on && dockProblem && <span className="warn" role="status"> The dock couldn't start: {dockProblem}.</span>}
+              </>
+            }
             checked={bar.on}
             onChange={(on) => setTaskbar({ on })}
           />
@@ -544,7 +552,7 @@ export default function Settings() {
             </Row>
             <Switch
               label="Blur what's behind"
-              help="Real frosted glass. While it's on, screenshots and screen sharing leave the taskbar out."
+              help="Real glass. With more than one screen, screenshots and screen sharing leave the taskbar out while it's on."
               checked={bar.blur}
               onChange={(blur) => setTaskbar({ blur })}
             />

@@ -1,102 +1,60 @@
-// Draws the glass over a picture, to look at it: preview.exe in.png out.png scale tint [x y w h]...
-// (pills in DIP). Also checks the lens. From a Visual Studio prompt, in tap/:
-//   cl /std:c++20 /EHsc /O2 /MT /DUNICODE preview.cpp /link d2d1.lib d3d11.lib dxguid.lib windowscodecs.lib ole32.lib WindowsApp.lib
-#include <windows.h>
-#include <d3d11.h>
-#include <wincodec.h>
+// Draws the glass over a picture, and checks it: preview.exe strip.bgra width height out.bgra scale [x y w h]...
+// (pills in DIP). From a Visual Studio prompt, in tap/: cl /std:c++20 /EHsc /O2 preview.cpp
+#include "liquid.h"
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include "liquid.h"
-using winrt::check_hresult;
-using winrt::com_ptr;
 
 static void check(bool ok, const char* what) {
-    if (!ok) fprintf(stderr, "lens check failed: %s\n", what), exit(1);
+    if (!ok) fprintf(stderr, "glass check failed: %s\n", what), exit(1);
 }
 
-static void check_lens() {
-    Shape s = shape_lenses(200, 60, {{10, 5, 180, 50, 14}}, 1);
-    auto at = [&](int x, int y, int c) { return (int)s.map[(y * 200 + x) * 4 + c]; };
-    check(at(100, 30, 1) == 128 && at(100, 30, 2) == 128, "the middle looks straight through");
-    check(at(100, 6, 1) > 180 && at(100, 53, 1) < 75, "top and bottom edges look inward");
-    check(at(11, 30, 2) > 180 && at(188, 30, 2) < 75, "left and right ends look inward");
-    check(at(2, 30, 2) == 128 && s.light[(30 * 200 + 2) * 4 + 3] == 0, "nothing bends outside the pill");
+static void check_glass() {
+    // Left half red, right half blue, under one pill.
+    const int w = 400, h = 72;
+    std::vector<BYTE> in(w * h * 4, 255), out(w * h * 4, 7);
+    for (int i = 0; i < w * h; i++) in[i * 4] = i % w < w / 2 ? 0 : 255, in[i * 4 + 1] = 0, in[i * 4 + 2] = i % w < w / 2 ? 255 : 0;
+    Liquid l;
+    l.shape(w, h, {{20, 5, 360, 62, 18}}, 1.5f, {});
+    l.draw(in.data(), out.data(), true);
+    auto at = [&](int x, int y, int k) { return (int)out[(y * w + x) * 4 + k]; };
+    check(at(60, 36, 2) > 180 && at(60, 36, 0) < 60, "red stays red far from the blue");
+    check(at(340, 36, 0) > 180 && at(340, 36, 2) < 60, "blue stays blue");
+    check(at(200, 36, 0) > 60 && at(200, 36, 2) > 60, "they melt where they meet");
+    check(at(5, 36, 3) == 7, "nothing is drawn outside the pill");
+    std::fill(in.begin(), in.end(), (BYTE)255);
+    l.draw(in.data(), out.data(), true);
+    check(at(200, 36, 1) < 130, "dark glass over white is dark enough for white text");
+    l.draw(in.data(), out.data(), false);
+    check(at(200, 36, 1) > 250, "light glass over white stays white");
+    l.shape(w, h, {{-30, -4, 50, 90, 12}, {390, 0, 40, 72, 12}}, 1.5f, {});  // partly outside: must not write there
+    l.draw(in.data(), out.data(), true);
 }
 
-int wmain(int argc, wchar_t** argv) {
-    check_lens();
-    if (argc < 9) return puts("lens ok"), 0;
-    winrt::init_apartment();
-    float scale = (float)_wtof(argv[3]), tint = (float)_wtof(argv[4]) / 100;
+int main(int argc, char** argv) {
+    check_glass();
+    puts("glass ok");
+    if (argc < 10) return 0;
+    int w = atoi(argv[2]), h = atoi(argv[3]);
+    float scale = (float)atof(argv[5]);
+    std::vector<BYTE> in((size_t)w * h * 4);
+    FILE* f = nullptr;
+    if (fopen_s(&f, argv[1], "rb") || fread(in.data(), 1, in.size(), f) != in.size()) return puts("cannot read the picture"), 1;
+    fclose(f);
     std::vector<Lens> lenses;
-    for (int i = 5; i + 3 < argc; i += 4) {
+    for (int i = 6; i + 3 < argc; i += 4) {
         float v[4];
-        for (int k = 0; k < 4; k++) v[k] = (float)_wtof(argv[i + k]) * scale;
+        for (int k = 0; k < 4; k++) v[k] = (float)atof(argv[i + k]) * scale;
         lenses.push_back({v[0], v[1], v[2], v[3], std::min<float>(v[2], v[3]) * 2 / 7});
     }
-    auto wic = winrt::create_instance<IWICImagingFactory>(CLSID_WICImagingFactory);
-    com_ptr<IWICBitmapDecoder> dec;
-    com_ptr<IWICBitmapFrameDecode> frame;
-    com_ptr<IWICFormatConverter> conv;
-    check_hresult(wic->CreateDecoderFromFilename(argv[1], nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, dec.put()));
-    check_hresult(dec->GetFrame(0, frame.put()));
-    check_hresult(wic->CreateFormatConverter(conv.put()));
-    check_hresult(conv->Initialize(frame.get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom));
-    UINT w, h;
-    conv->GetSize(&w, &h);
-    std::vector<BYTE> px((size_t)w * h * 4);
-    check_hresult(conv->CopyPixels(nullptr, w * 4, (UINT)px.size(), px.data()));
-
-    com_ptr<ID3D11Device> dev;
-    com_ptr<ID2D1Factory1> fac;
-    com_ptr<ID2D1Device> d2;
-    com_ptr<ID2D1DeviceContext> dc;
-    check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, dev.put(), nullptr, nullptr));
-    check_hresult(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, fac.put()));
-    check_hresult(fac->CreateDevice(dev.as<IDXGIDevice>().get(), d2.put()));
-    check_hresult(d2->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, dc.put()));
-    auto fmt = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
-    com_ptr<ID2D1Bitmap1> glassy, out, read;
-    check_hresult(dc->CreateBitmap({w, h}, nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, fmt), glassy.put()));
-    check_hresult(dc->CreateBitmap({w, h}, px.data(), w * 4, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, fmt), out.put()));
-    check_hresult(dc->CreateBitmap({w, h}, nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, fmt), read.put()));
-    Liquid glass;
-    check_hresult(glass.make(dc.get(), w, h, scale));
-    check_hresult(glass.shape(w, h, lenses, scale));
-    check_hresult(glass.draw(dc.get(), glassy.get(), px.data(), w, true));
-
-    // The tint, as Pill draws it on dark glass: short of the edge.
-    dc->SetTarget(out.get());
-    dc->BeginDraw();
-    dc->SetTransform(D2D1::Matrix3x2F::Identity());
-    for (auto& l : lenses) {
-        D2D1_RECT_F r{l.x, l.y, l.x + l.w, l.y + l.h};
-        com_ptr<ID2D1BitmapBrush> fill;
-        com_ptr<ID2D1SolidColorBrush> grey;
-        check_hresult(dc->CreateBitmapBrush(glassy.get(), fill.put()));
-        check_hresult(dc->CreateSolidColorBrush(D2D1::ColorF(30 / 255.f, 30 / 255.f, 34 / 255.f, tint), grey.put()));
-        dc->FillRoundedRectangle({r, l.r, l.r}, fill.get());
-        float e = scale;
-        dc->FillRoundedRectangle({{r.left + e, r.top + e, r.right - e, r.bottom - e}, l.r - e, l.r - e}, grey.get());
-    }
-    check_hresult(dc->EndDraw());
-    check_hresult(read->CopyFromBitmap(nullptr, out.get(), nullptr));
-    D2D1_MAPPED_RECT m;
-    check_hresult(read->Map(D2D1_MAP_OPTIONS_READ, &m));
-    com_ptr<IWICStream> file;
-    com_ptr<IWICBitmapEncoder> enc;
-    com_ptr<IWICBitmapFrameEncode> fr;
-    check_hresult(wic->CreateStream(file.put()));
-    check_hresult(file->InitializeFromFilename(argv[2], GENERIC_WRITE));
-    check_hresult(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, enc.put()));
-    check_hresult(enc->Initialize(file.get(), WICBitmapEncoderNoCache));
-    check_hresult(enc->CreateNewFrame(fr.put(), nullptr));
-    check_hresult(fr->Initialize(nullptr));
-    check_hresult(fr->SetSize(w, h));
-    auto pf = GUID_WICPixelFormat32bppBGRA;
-    check_hresult(fr->SetPixelFormat(&pf));
-    check_hresult(fr->WritePixels(h, m.pitch, m.pitch * h, m.bits));
-    check_hresult(fr->Commit());
-    check_hresult(enc->Commit());
-    return 0;
+    Liquid l;
+    l.shape(w, h, lenses, scale, {});
+    auto out = in, px = in;
+    auto t = std::chrono::steady_clock::now();
+    for (int i = 0; i < 50; i++) l.draw(in.data(), px.data(), true);
+    printf("%.2f ms a picture\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count() / 50);
+    l.draw(in.data(), out.data(), true);
+    if (fopen_s(&f, argv[4], "wb")) return 1;
+    fwrite(out.data(), 1, out.size(), f);
+    fclose(f);
 }
